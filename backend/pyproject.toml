@@ -49,10 +49,13 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF", "SIM", "PT", "C4"]
-ignore = ["S101", "B008", "RUF012"]
+# ASYNC109: provider `timeout` params are httpx per-phase timeout configs, not deadlines;
+# overall deadlines are enforced with asyncio.timeout in the reliability engine.
+ignore = ["S101", "B008", "RUF012", "ASYNC109"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S105", "S106", "S311"]
+# PT012: iterating a stream inside pytest.raises is the behaviour under test.
+"tests/**" = ["S105", "S106", "S311", "PT012"]
 "migrations/**" = ["E501"]
 
 [tool.mypy]

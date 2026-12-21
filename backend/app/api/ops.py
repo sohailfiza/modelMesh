@@ -55,6 +55,9 @@ async def ready(request: Request) -> JSONResponse:
         log.warning("ready_check_failed", dependency="redis", error=type(exc).__name__)
         checks["redis"] = {"status": "error", "error": type(exc).__name__}
 
+    # Configuration only: provider reachability is tracked by circuit breakers, not probed here.
+    checks["providers"] = {"status": "ok", "configured": state.providers.names()}
+
     db_ok = (
         checks["database"]["status"] == "ok" and checks.get("migrations", {}).get("status") == "ok"
     )

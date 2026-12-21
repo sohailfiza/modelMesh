@@ -19,6 +19,7 @@ from app.database.session import Database
 from app.observability.logging import configure_logging, get_logger
 from app.observability.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
 from app.observability.tracing import setup_tracing
+from app.providers.registry import ProviderRegistry
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 log = get_logger("modelmesh")
@@ -39,11 +40,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.db = Database(settings)
         app.state.redis = RedisClient(settings)
+        app.state.providers = ProviderRegistry.from_settings(settings)
         app.state.expected_revision = expected_migration_head()
         log.info("startup", env=settings.env, version=settings.version)
         try:
             yield
         finally:
+            await app.state.providers.aclose()
             await app.state.redis.close()
             await app.state.db.dispose()
             log.info("shutdown")

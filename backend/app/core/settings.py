@@ -21,6 +21,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        env_ignore_empty=True,  # `KEY=` in .env or compose means "unset", not ""
         secrets_dir=os.environ.get("SECRETS_DIR") or None,
     )
 
@@ -58,11 +59,38 @@ class Settings(BaseSettings):
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024)
     trust_proxy_headers: bool = False
 
+    # --- Providers ------------------------------------------------------------------------
+    # A provider is enabled only when its API key is set. Keys never leave the backend.
+    openai_api_key: SecretStr | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_organization: str | None = None
+    openai_project: str | None = None
+    anthropic_api_key: SecretStr | None = None
+    anthropic_base_url: str = "https://api.anthropic.com"
+    anthropic_version: str = "2023-06-01"
+    anthropic_default_max_tokens: int = Field(default=4096, ge=1)
+    gemini_api_key: SecretStr | None = None
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    # None means: enabled everywhere except ENV=prod.
+    mock_provider_enabled: bool | None = None
+    provider_connect_timeout_s: float = Field(default=5.0, gt=0)
+    provider_read_timeout_s: float = Field(default=120.0, gt=0)
+    provider_write_timeout_s: float = Field(default=30.0, gt=0)
+    provider_pool_timeout_s: float = Field(default=5.0, gt=0)
+    provider_max_connections: int = Field(default=100, ge=1)
+    provider_max_keepalive_connections: int = Field(default=20, ge=0)
+
     # --- Observability --------------------------------------------------------------------
     log_level: str = "INFO"
     log_json: bool = True
     otel_exporter_otlp_endpoint: str | None = None
     otel_service_name: str = "modelmesh-api"
+
+    @property
+    def mock_provider_active(self) -> bool:
+        if self.mock_provider_enabled is None:
+            return self.env != "prod"
+        return self.mock_provider_enabled
 
     @model_validator(mode="after")
     def _reject_insecure_secrets_in_prod(self) -> Settings:

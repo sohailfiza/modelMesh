@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 1)_
+_Last updated: 2026-12-22 (end of Phase 2)_
 
 Legend:
 - ✅ implemented and tested
@@ -14,8 +14,9 @@ Legend:
 |---|---|
 | 0: Architecture and design docs | ✅ approved 2026-12-22 |
 | 1: Backend foundation | ✅ (details below) |
-| 2: Provider infrastructure | next |
-| 3–9 | 📐 |
+| 2: Provider infrastructure | ✅ (details below) |
+| 3: Gateway, routing, reliability | next |
+| 4–9 | 📐 |
 
 ## Phase 1: Backend foundation
 
@@ -72,15 +73,49 @@ These figures are from local runs, not CI.
 - Nested FastAPI routers expose only the local route path, so metrics were labeled
   `/auth/login`. The middleware now rebuilds the full route template from path params.
 
+## Phase 2: Provider infrastructure
+
+| Item | Status | Notes |
+|---|---|---|
+| Canonical request/response/stream types | ✅ | `app/providers/schemas.py`. Text and image parts, JSON object and JSON schema response formats. |
+| Provider interface + registry (DI) | ✅ | `BaseLLMProvider`. `ProviderRegistry` is built in the lifespan and stored on `app.state.providers`. A provider is enabled only when its key is set. |
+| Error normalization + policy table | ✅ | 12 kinds, each with retry / fallback / trips-breaker flags. Messages are redacted and truncated. `possibly_billed` is set on read timeouts. |
+| OpenAI adapter | ✅ | Complete, stream (`include_usage`), cached and reasoning tokens, refusal → content filter, error-code mapping, list models. `OpenAICompatibleProvider` is the base for compatible endpoints. |
+| Anthropic adapter | ✅ | System merge, role merge, base64 and URL images, cumulative stream usage, in-stream `error` events, 529 → overloaded |
+| Gemini adapter | ✅ | `systemInstruction`, `responseJsonSchema`, thought parts excluded, `thoughtsTokenCount` counted as output, `RetryInfo`, per-day quota → `QUOTA_EXCEEDED`, paginated model list |
+| Streaming (provider level) | ✅ | In-house SSE parser. Non-2xx responses fail before the first event. A truncated stream raises `CONNECTION`. Gateway SSE to clients comes in Phase 3. |
+| Timeouts | ✅ | Per-call `ProviderTimeout`; pooled clients per provider; `follow_redirects=False` |
+| Mock provider | ✅ | Deterministic echo/lorem/json, plus fault modifiers for latency, per-token delay, fail rate, error kinds, timeout, invalid response, mid-stream abort and missing usage |
+| Provider unit tests | ✅ | 134 tests using `respx` HTTP mocks; no network |
+| Live provider tests | 🟡 | `tests/live`, opt-in (`-m live`), skipped without keys. **Never run.** They need paid keys, and none are configured. |
+| Tool / function calling | ⏳ | Out of v1 scope (spec §5.2 does not require it) |
+
+### Verification (local, 2026-12-22)
+
+- `pytest`: full suite **256 passed**, 3 live tests deselected. One regression test (empty env vars) was added afterwards, and the unit suite was re-run: **189 passed**. Branch coverage **94 %**. Run time was
+  about 80 s on a heavily loaded machine (load average 10–16 from other processes). The suite
+  itself is CPU-light.
+- `ruff check`, `ruff format --check`, and `mypy --strict` (`app` + `tests`): clean.
+- Vendor payloads in tests are written by hand from public API documentation, checked
+  2026-12-22. They are not recordings. Real-vendor compatibility stays unverified until the live
+  tests are run with keys.
+
+### Bugs found and fixed during Phase 2
+
+- An empty variable in `.env` or Compose, such as `MOCK_PROVIDER_ENABLED=`, crashed settings
+  parsing. Settings now use `env_ignore_empty=True`, and a regression test covers it.
+- The Phase 0 cost formula (LLD §6.1) would have billed Anthropic cache-write tokens twice. It
+  was corrected before any billing code exists.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
 |---|---|---|
 | Foundation, auth, tenancy, RBAC, API keys (5.11, 8) | ✅ | 1 |
-| Provider interface + canonical schemas (5.2) | 📐 | 2 |
-| OpenAI / Anthropic / Gemini adapters (5.2) | 📐 | 2 |
-| Mock provider with fault injection | 📐 | 2 |
-| Streaming (SSE) | 📐 | 2–3 |
+| Provider interface + canonical schemas (5.2) | ✅ | 2 |
+| OpenAI / Anthropic / Gemini adapters (5.2) | ✅ (mock-tested; live untested) | 2 |
+| Mock provider with fault injection | ✅ | 2 |
+| Streaming (SSE) | 🟡 provider level done; client SSE in 3 | 2–3 |
 | Tool/function calling | ⏳ | after 3 |
 | `POST /v1/chat/completions`, `GET /v1/models` (5.1) | 📐 | 3 |
 | Model registry + routing policies and strategies (5.3) | 📐 | 3 |

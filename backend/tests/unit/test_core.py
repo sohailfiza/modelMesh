@@ -86,3 +86,13 @@ def test_prod_settings_accept_strong_secrets() -> None:
     )
     assert settings.env == "prod"
     assert "jjjj" not in repr(settings)
+
+
+def test_empty_env_vars_mean_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.settings import Settings
+
+    monkeypatch.setenv("MOCK_PROVIDER_ENABLED", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    settings = Settings(env="test")
+    assert settings.mock_provider_enabled is None
+    assert settings.openai_api_key is None

@@ -39,6 +39,7 @@ troubleshooting.
   requirement gaps
 - [Low-level design](docs/LLD.md): interfaces and algorithms for providers, routing, reliability,
   billing, limits, caching and evaluation
+- [Provider integration guide](docs/PROVIDER_INTEGRATION.md): adapter contract, error policy, vendor notes, adding a provider
 - [Database design](docs/DATABASE_DESIGN.md): schema, ERD, isolation, transactions, retention
 - [API design](docs/API_DESIGN.md): gateway, admin and ops contracts
 - [Architecture decision records](docs/adr/README.md)

@@ -94,53 +94,50 @@ become `500 internal_error`: the stack trace is logged and the client gets only 
 ### 3.1 Canonical schemas (`providers/schemas.py`)
 
 ```python
-class ContentPart(BaseModel):  # discriminated union on "type"
-    type: Literal["text", "image_url"]
-    text: str | None = None
-    image_url: ImageURL | None = None
+# Requests are Pydantic (validated at the edge); responses and stream events are slotted
+# dataclasses (built on the hot path, never validated twice).
+ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "developer", "user", "assistant", "tool"]
-    content: str | list[ContentPart] | None
+    role: Literal["system", "developer", "user", "assistant"]
+    content: str | list[ContentPart]
     name: str | None = None
-    tool_calls: list[ToolCall] | None = None      # planned
-    tool_call_id: str | None = None               # planned
+    # tool / tool_calls: planned (function calling is out of v1 scope)
 
-class ChatRequest(BaseModel):                     # provider-agnostic
+class ChatRequest(BaseModel):                     # provider-agnostic, extra="forbid"
     model: str                                    # provider-native model id (after routing)
-    messages: list[ChatMessage]
-    temperature: float | None = None
-    top_p: float | None = None
-    max_tokens: int | None = None
-    stop: list[str] | None = None
-    seed: int | None = None
-    response_format: ResponseFormat | None = None # text | json_object | json_schema
-    tools: list[ToolDef] | None = None            # planned
-    tool_choice: ToolChoice | None = None         # planned
-    user: str | None = None
+    messages: list[ChatMessage]                   # min 1
+    temperature: float | None                     # 0..2
+    top_p: float | None                           # 0..1
+    max_tokens: int | None                        # >= 1
+    stop: list[str] | None                        # <= 16 entries
+    seed: int | None
+    response_format: ResponseFormat | None        # text | json_object | json_schema
+    user: str | None
 
-class Usage(BaseModel):
-    input_tokens: int
-    output_tokens: int
+@dataclass(slots=True)
+class Usage:
+    input_tokens: int          # TOTAL prompt tokens, including cached reads and cache writes
+    output_tokens: int         # includes reasoning / thinking tokens (billed as output)
     cached_input_tokens: int = 0
     cache_write_tokens: int = 0                   # Anthropic cache creation
-    source: Literal["provider", "estimated"]
+    reasoning_tokens: int = 0                     # informational subset of output_tokens
+    source: Literal["provider", "estimated"] = "provider"
 
-class ChatResponse(BaseModel):
-    id: str                                       # provider response id
-    model: str                                    # provider-reported model
-    content: str | None
-    tool_calls: list[ToolCall] | None = None
-    finish_reason: Literal["stop", "length", "tool_calls", "content_filter", "error"]
-    usage: Usage
-    raw_latency_ms: float
+@dataclass(slots=True)
+class ChatResponse:
+    id: str; provider: str; model: str            # provider-reported model
+    content: str
+    finish_reason: FinishReason                   # stop | length | content_filter | tool_calls | other
+    usage: Usage | None                           # None => gateway estimates
 
-class StreamEvent(BaseModel):                     # discriminated on "type"
-    type: Literal["delta", "usage", "finish"]
-    content_delta: str | None = None
-    usage: Usage | None = None
-    finish_reason: str | None = None
+StreamEvent = StreamDelta(text) | StreamUsage(usage) | StreamFinish(finish_reason)
 ```
+
+`Usage.input_tokens` is always the total, so every vendor's numbers mean the same thing.
+Anthropic reports uncached input apart from cache reads and writes, so the adapter adds the three
+together. Gemini's `thoughtsTokenCount` and OpenAI's `reasoning_tokens` are folded into
+`output_tokens`, because both vendors bill them as output.
 
 ### 3.2 Interface (`providers/base.py`)
 
@@ -174,8 +171,9 @@ dev and CI. The gateway asks the registry for adapters by name and never imports
 ### 3.3 Normalized errors
 
 ```python
-class ProviderErrorKind(StrEnum):
+class ProviderErrorKind(StrEnum):   # policy table: providers/errors.py::POLICIES
     RATE_LIMITED      # 429                          retry: yes (honor retry-after)  fallback: yes
+    QUOTA_EXCEEDED    # billing / daily quota gone   retry: no                       fallback: yes
     OVERLOADED        # 503/529, "overloaded"        retry: yes                      fallback: yes
     SERVER_ERROR      # 500/502/504                  retry: yes                      fallback: yes
     TIMEOUT           # connect/read timeout         retry: yes*                     fallback: yes
@@ -198,18 +196,30 @@ record, so cost reports can show the uncertainty.
 |---|---|---|---|
 | System prompt | `system`/`developer` message | top-level `system` string | `systemInstruction` |
 | Roles | pass-through | consecutive same-role messages merged; must start with `user` | `assistant`→`model`; merged |
-| `max_tokens` | optional | **required**; defaults to model's `default_max_output_tokens` | `generationConfig.maxOutputTokens` |
+| `max_tokens` | sent as `max_completion_tokens` (configurable per provider for older OpenAI-compatible servers) | **required**; defaults to model's `default_max_output_tokens` | `generationConfig.maxOutputTokens` |
 | Stop | `stop` | `stop_sequences` | `generationConfig.stopSequences` |
-| JSON mode | `response_format` | emulated: system instruction + prefill `{`; validated after | `responseMimeType: application/json` (+ `responseSchema`) |
+| JSON mode | `response_format` | emulated: appended system instruction (output validated by the caller) | `responseMimeType: application/json` (+ `responseJsonSchema`) |
 | Streaming | SSE `data:` chunks, `[DONE]`; `stream_options.include_usage` | SSE events `message_start`, `content_block_delta`, `message_delta` (usage), `message_stop` | `:streamGenerateContent?alt=sse` |
-| Usage | `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens` | `usage.input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` | `usageMetadata.promptTokenCount`, `candidatesTokenCount`, `cachedContentTokenCount` |
+| Usage | `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens` | `input_tokens` + `cache_read_input_tokens` + `cache_creation_input_tokens`; `output_tokens` (cumulative in `message_delta`) | `promptTokenCount`, `candidatesTokenCount` + `thoughtsTokenCount`, `cachedContentTokenCount` |
 | Retry-After | header `retry-after`, `x-ratelimit-reset-*` | header `retry-after` | `RetryInfo` in error details |
 | Finish reason | `stop/length/tool_calls/content_filter` | `end_turn/max_tokens/stop_sequence/tool_use` | `STOP/MAX_TOKENS/SAFETY/RECITATION` |
 
-The mock provider is deterministic: it echoes or templates output from a seed, and token counts are
-computed from text. It supports fault injection through a model name or a request metadata field:
-`mock/fail-rate-0.3`, `mock/latency-500ms`, `mock/timeout`, `mock/429`. This drives the
-reliability tests and load tests without paid keys.
+The mock provider (`providers/mock.py`) runs in-process. Its output is deterministic, and token
+counts come from the text at about 4 characters per token. The model id picks a base behavior and
+`+`-separated fault modifiers:
+
+| Part | Meaning |
+|---|---|
+| `echo` / `lorem` / `json` | base output |
+| `latency-<N>ms`, `tpt-<N>ms` | delay before first token, delay between tokens |
+| `fail-rate-<p>` | server error with probability p (seedable RNG) |
+| `error-<400\|401\|404\|429\|500\|503\|quota\|context\|content-filter>` | always fail with that kind |
+| `timeout` | sleep for the read timeout, then raise TIMEOUT |
+| `invalid-response`, `abort-after-<N>`, `no-usage` | malformed body, mid-stream disconnect, missing usage |
+
+For example, `mock/echo+latency-200ms+fail-rate-0.3`. This drives the reliability, failure and
+load tests without paid keys. The mock is on by default outside `ENV=prod`; set
+`MOCK_PROVIDER_ENABLED` to override.
 
 ## 4. Routing engine
 
@@ -380,11 +390,14 @@ active price per model in-process and refreshes it on admin changes through a Re
 Cost is computed with `Decimal` and stored as `NUMERIC(20,10)`:
 
 ```
-cost = (input_tokens - cached_input_tokens) * input_price_per_mtok / 1e6
+cost = (input_tokens - cached_input_tokens - cache_write_tokens) * input_price_per_mtok / 1e6
      + cached_input_tokens * cached_input_price_per_mtok / 1e6
      + cache_write_tokens  * cache_write_price_per_mtok  / 1e6
      + output_tokens       * output_price_per_mtok       / 1e6
 ```
+
+`input_tokens` is the total (see §3.1), so cached reads and cache writes are subtracted before the
+base input price is applied. Without that, they would be billed twice.
 
 Every usage record stores the `pricing_id` it used. **Recalculation** is an admin job over a date
 range and model: it recomputes cost with a chosen pricing row, sets `cost_usd`, `pricing_id` and
