@@ -1,0 +1,341 @@
+# ModelMesh — Database Design
+
+> Status: **Phase 0 proposal**. The schema is created by Alembic migrations, starting in Phase 1.
+> This document is updated with every migration that changes it.
+
+## 1. Conventions
+
+- **PostgreSQL 16** with the `pgvector` extension. `citext` is used for emails and slugs.
+- **Primary keys** are `uuid` (UUIDv7 generated in the app), so ids are time-ordered.
+- **Timestamps** are `timestamptz`. `created_at` defaults to `now()`. `updated_at` is maintained
+  by the ORM.
+- **Tenant scoping**: every tenant-owned table has `organization_id uuid NOT NULL` with an FK, and
+  every tenant query filters on it. Composite indexes lead with `organization_id`.
+- **Money** is stored as `NUMERIC(20,10)` USD with a `currency char(3) DEFAULT 'USD'`. Redis
+  counters use integer micro-USD.
+- **Soft deletion** is used only where history must remain resolvable:
+  - `organizations.deleted_at`
+  - `projects.archived_at`
+  - `api_keys.revoked_at`
+  - `prompts.archived_at`
+  - `users.deactivated_at`
+
+  Everything else is hard-deleted or kept immutable.
+- **Constraint naming** follows the SQLAlchemy `naming_convention` (`pk_`, `fk_`, `uq_`, `ix_`,
+  `ck_`), so Alembic diffs are stable.
+- **Enums** are stored as `text` with `CHECK` constraints rather than native PG enums. That makes
+  adding values a non-blocking migration.
+
+## 2. Entity-relationship overview
+
+```mermaid
+erDiagram
+    organizations ||--o{ memberships : has
+    users ||--o{ memberships : has
+    users ||--o{ refresh_tokens : has
+    organizations ||--o{ projects : owns
+    projects ||--o{ api_keys : issues
+    organizations ||--o{ access_policies : defines
+    organizations ||--o{ routing_policies : defines
+    organizations ||--o{ limit_policies : defines
+    organizations ||--o{ budget_allocations : defines
+    budget_allocations ||--o{ budget_reservations : tracks
+
+    providers ||--o{ models : offers
+    models ||--o{ model_pricing : "priced by (versioned)"
+
+    projects ||--o{ requests : receives
+    api_keys ||--o{ requests : authenticates
+    requests ||--o{ request_attempts : "tried as"
+    requests ||--o| request_payloads : "optionally stores"
+    requests ||--o{ usage_records : produces
+    model_pricing ||--o{ usage_records : "costed with"
+    requests ||--o| request_feedback : "rated by"
+
+    projects ||--o{ prompts : contains
+    prompts ||--o{ prompt_versions : versions
+    prompts ||--o{ prompt_labels : labels
+    prompt_labels }o--|| prompt_versions : "points to"
+
+    projects ||--o{ evaluation_datasets : contains
+    evaluation_datasets ||--o{ evaluation_dataset_versions : versions
+    evaluation_dataset_versions ||--o{ evaluation_cases : contains
+    evaluation_dataset_versions ||--o{ evaluation_runs : "evaluated by"
+    evaluation_runs ||--o{ evaluation_run_targets : compares
+    evaluation_runs ||--o{ evaluation_results : produces
+    evaluation_cases ||--o{ evaluation_results : "scored in"
+
+    projects ||--o{ experiments : runs
+    experiments ||--o{ experiment_variants : has
+    experiments ||--o{ experiment_assignments : records
+    requests ||--o| experiment_assignments : "assigned in"
+
+    organizations ||--o{ semantic_cache_entries : caches
+    organizations ||--o{ audit_logs : "audited by"
+```
+
+## 3. Tables
+
+Column lists show the important fields. The full definitions live in the migrations.
+
+### 3.1 Tenancy and identity
+
+**organizations**: `id`, `name`, `slug citext UNIQUE`, `settings jsonb` (cache defaults, payload
+logging mode, retention days, Redis failure mode), `created_at`, `updated_at`, `deleted_at`.
+
+**users**: `id`, `email citext UNIQUE`, `password_hash`, `display_name`, `is_platform_admin bool`,
+`last_login_at`, `deactivated_at`, timestamps.
+
+**memberships**: `id`, `organization_id FK`, `user_id FK`, `role CHECK IN
+('owner','admin','developer','viewer')`.
+- `UNIQUE(organization_id, user_id)`; index on `(user_id)`.
+
+**refresh_tokens**: `id`, `user_id FK`, `family_id`, `token_hash UNIQUE`, `expires_at`,
+`revoked_at`, `replaced_by_id`, `created_ip`, `user_agent`.
+
+**projects**: `id`, `organization_id FK`, `name`, `slug`, `settings jsonb` (overrides of org
+settings), `archived_at`, timestamps.
+- `UNIQUE(organization_id, slug)`.
+
+**api_keys**: `id`, `organization_id FK`, `project_id FK`, `name`, `prefix char(8)`, `key_hash
+bytea`, `key_hash_version smallint`, `scopes text[]`, `expires_at`, `last_used_at`, `created_by FK users`, `revoked_at`,
+`created_at`.
+- `UNIQUE(prefix)`; index on `(organization_id, project_id)`.
+- `last_used_at` is updated at most once a minute per key through a Redis-throttled write.
+
+### 3.2 Provider and model registry (global, platform-admin managed)
+
+**providers**: `id`, `slug UNIQUE` (`openai`, `anthropic`, `gemini`, `mock`), `display_name`,
+`adapter` (adapter class key), `base_url`, `enabled bool`, `config jsonb` (timeouts and so on;
+**never secrets**), timestamps.
+
+**models**: `id`, `provider_id FK`, `name` (gateway-facing, e.g. `gpt-4o-mini`), `provider_model_id`
+(vendor id), `capabilities text[]` (`chat`, `streaming`, `json_mode`, `tools`, `vision`),
+`context_window int`, `max_output_tokens int`, `default_max_output_tokens int`, `status CHECK IN
+('active','deprecated','disabled')`, `metadata jsonb`, timestamps.
+- `UNIQUE(provider_id, name)`.
+
+**model_pricing**: `id`, `model_id FK`, `version int`, `input_per_mtok`, `output_per_mtok`,
+`cached_input_per_mtok`, `cache_write_per_mtok` (all `NUMERIC(20,10)`), `currency`,
+`effective_from`, `effective_to NULL`, `source_url`, `as_of date`, `notes`, `created_by`,
+`created_at`.
+- `UNIQUE(model_id, version)`.
+- A partial unique index on `(model_id) WHERE effective_to IS NULL` guarantees exactly one active
+  price.
+- An exclusion constraint on `(model_id, tstzrange(effective_from, effective_to))` prevents
+  overlapping price windows.
+
+**provider_credentials** *(planned: BYOK)*: `id`, `organization_id FK NULL` (NULL = platform),
+`provider_id FK`, `ciphertext bytea`, `nonce`, `key_version`, `created_at`, `revoked_at`.
+
+### 3.3 Policies
+
+**access_policies**: `id`, `organization_id FK`, `project_id FK NULL`, `allowed_providers text[]
+NULL` (NULL = all), `denied_providers text[]`, `allowed_models text[] NULL`, `denied_models
+text[]`, `allow_cross_provider_fallback bool`, `max_cost_per_request_usd NUMERIC NULL`, timestamps.
+- `UNIQUE(organization_id, project_id)`, with `NULLS NOT DISTINCT` so there is one org-level row.
+
+**routing_policies**: `id`, `organization_id FK NULL` (NULL = platform default), `project_id FK
+NULL`, `name` (alias, e.g. `fast`, `cheap`, `default`), `strategy`, `candidates jsonb` (`[{model:
+"openai/gpt-4o-mini", priority, weight, timeout_s}]`), `constraints jsonb`, `fallback jsonb`
+(`enabled`, `max_candidates`, `on_kinds`), `retry jsonb`, `allow_client_override bool`, `version
+int`, `enabled bool`, timestamps.
+- `UNIQUE(organization_id, project_id, name) NULLS NOT DISTINCT`.
+
+**limit_policies**: `id`, `organization_id FK NULL` (NULL = global), `scope_type CHECK IN
+('global','organization','project','api_key','end_user')`, `scope_id uuid NULL`, `rpm`, `tpm`,
+`max_concurrent`, `daily_tokens`, `monthly_tokens` (all `int NULL` = unlimited), timestamps.
+- `UNIQUE(scope_type, scope_id) NULLS NOT DISTINCT`. An `end_user` row with a NULL `scope_id` is
+  the per-end-user default.
+
+### 3.4 Budgets
+
+**budget_allocations**: `id`, `organization_id FK`, `scope_type CHECK IN
+('organization','project','api_key')`, `scope_id uuid`, `period CHECK IN
+('daily','monthly','total')`, `limit_usd NUMERIC(20,10)`, `warn_thresholds numeric[]` (default
+`{0.5,0.8,0.9}`), `hard_limit bool`, `enabled bool`, timestamps.
+- `UNIQUE(scope_type, scope_id, period)`.
+
+**budget_reservations**: `id` (= reservation id), `organization_id`, `request_id`, `budget_ids
+uuid[]`, `estimated_cost`, `actual_cost NULL`, `status CHECK IN
+('reserved','settled','released','expired')`, `created_at`, `settled_at`.
+- Index on `(organization_id, created_at)`.
+- Rows are written at settlement time. While a reservation is live it exists only in Redis (see
+  ADR-0005).
+
+**budget_alerts**: `id`, `budget_id FK`, `period_key`, `threshold`, `spent_at_crossing`,
+`created_at`.
+- `UNIQUE(budget_id, period_key, threshold)`.
+
+### 3.5 Request log and usage
+
+**requests**: one row per gateway or evaluation call.
+
+| Column group | Columns |
+|---|---|
+| Identity | `id` (= request_id), `client_request_id`, `organization_id`, `project_id`, `api_key_id NULL`, `end_user` |
+| Context | `source CHECK IN ('gateway','evaluation','prompt_test')`, `endpoint`, `requested_model`, `routing_policy_id`, `final_provider`, `final_model_id FK NULL` |
+| Status | `status CHECK IN ('success','error','cancelled')`, `http_status`, `error_type`, `error_code` |
+| Flags | `stream bool`, `cache_result CHECK IN ('miss','exact','semantic','bypass')`, `cache_similarity` |
+| Attempts | `attempt_count`, `fallback_used bool` |
+| Timing | `latency_ms`, `ttft_ms` (stream), `gateway_overhead_ms` |
+| Tokens | `input_tokens`, `output_tokens`, `cached_input_tokens` |
+| Cost | `cost_usd` (denormalized from usage for fast analytics) |
+| Links | `prompt_version_id FK NULL`, `experiment_id NULL`, `experiment_variant NULL` |
+| Routing | `routing_decision jsonb` (explanation, rejected candidates) |
+| Metadata | `metadata jsonb` (client tags, ≤ 4 KB), `created_at` |
+
+Indexes:
+- `(organization_id, created_at DESC)`
+- `(project_id, created_at DESC)`
+- `(organization_id, final_model_id, created_at)`
+- `(organization_id, status, created_at)`
+- `(client_request_id)` where not null
+- BRIN on `created_at`
+
+**request_attempts**: `id`, `request_id FK`, `organization_id`, `attempt_no`, `provider`,
+`model_id`, `outcome CHECK IN ('success','error','skipped_circuit_open','skipped_budget')`,
+`error_kind`, `http_status`, `latency_ms`, `retry_delay_ms`, `possibly_billed bool`,
+`started_at`.
+- Index on `(request_id)`.
+
+**request_payloads** (opt-in per project; purged by retention): `request_id PK FK`,
+`organization_id`, `request_body jsonb` (redacted), `response_body jsonb`, `expires_at`.
+- Index on `(expires_at)`.
+
+**usage_records**: `id`, `request_id FK`, `attempt_id FK NULL`, `organization_id`, `project_id`,
+`api_key_id`, `provider`, `model_id FK`, `source` (gateway, evaluation), `input_tokens`,
+`output_tokens`, `cached_input_tokens`, `cache_write_tokens`, `total_tokens` (generated column),
+`usage_source CHECK IN ('provider','estimated')`, `pricing_id FK model_pricing`, `cost_usd`,
+`original_cost_usd NULL`, `recalculated_at NULL`, `currency`, `created_at`.
+- Indexes on `(organization_id, created_at)`, `(organization_id, project_id, created_at)` and
+  `(model_id, created_at)`.
+- Failed attempts that a provider still billed (reported usage on error, or `possibly_billed`)
+  produce usage rows too, so spend is not under-counted.
+
+**request_feedback**: `request_id PK FK`, `organization_id`, `score numeric`, `label text`,
+`comment text` (≤ 2 KB), `created_at`.
+
+### 3.6 Prompts
+
+**prompts**: `id`, `organization_id`, `project_id FK`, `name`, `description`, `tags text[]`,
+`archived_at`, timestamps.
+- `UNIQUE(project_id, name)`.
+
+**prompt_versions**: `id`, `organization_id`, `prompt_id FK`, `version int`, `template jsonb`
+(message list), `variables jsonb` (JSON Schema of variables), `default_model`, `default_params
+jsonb`, `status CHECK IN ('draft','published','archived')`, `published_at`, `created_by`,
+`changelog`, `created_at`.
+- `UNIQUE(prompt_id, version)`.
+- A trigger `prompt_versions_immutable` raises on UPDATE of `template`, `variables`,
+  `default_model` or `default_params` when `published_at IS NOT NULL`.
+
+**prompt_labels**: `prompt_id FK`, `label` (`production`, `staging`, ...), `prompt_version_id FK`,
+`updated_by`, `updated_at`.
+- `PK(prompt_id, label)`.
+
+### 3.7 Evaluation
+
+**evaluation_datasets**: `id`, `organization_id`, `project_id FK`, `name`, `description`,
+`task_type`, timestamps.
+- `UNIQUE(project_id, name)`.
+
+**evaluation_dataset_versions**: `id`, `organization_id`, `dataset_id FK`, `version int`,
+`case_count`, `content_hash`, `created_by`, `created_at`.
+- `UNIQUE(dataset_id, version)`.
+- Immutable once created. Edits create a new version, copy-on-write.
+
+**evaluation_cases**: `id`, `organization_id`, `dataset_version_id FK`, `external_id`, `input
+jsonb` (messages or variables), `reference jsonb NULL`, `metadata jsonb`, `ordinal int`.
+- `UNIQUE(dataset_version_id, ordinal)`.
+
+**evaluation_runs**: `id`, `organization_id`, `project_id`, `dataset_version_id FK`, `name`,
+`status CHECK IN ('queued','running','completed','failed','cancelled')`, `config jsonb` (metrics,
+judge rubric, concurrency, repetitions), `summary jsonb` (aggregates and comparisons, written on
+completion), `limitations jsonb`, `started_at`, `finished_at`, `created_by`, `created_at`.
+
+**evaluation_run_targets**: `id`, `run_id FK`, `label`, `model_ref` or `routing_policy_id`,
+`prompt_version_id NULL`, `params jsonb`.
+- `UNIQUE(run_id, label)`.
+
+**evaluation_results**: `id`, `organization_id`, `run_id FK`, `target_id FK`, `case_id FK`,
+`repetition int`, `request_id FK requests NULL`, `output jsonb`, `error jsonb`, `latency_ms`,
+`input_tokens`, `output_tokens`, `cost_usd`, `scores jsonb` (`{metric: {value, passed,
+details}}`), `judge jsonb` (model, prompt version, rubric hash), `created_at`.
+- `UNIQUE(run_id, target_id, case_id, repetition)`. This constraint is what makes resume
+  idempotent.
+
+### 3.8 Experiments
+
+**experiments**: `id`, `organization_id`, `project_id FK`, `name`, `hypothesis`, `status CHECK IN
+('draft','running','paused','completed')`, `assignment_unit CHECK IN
+('request','end_user','api_key')`, `match jsonb` (which requests are eligible, e.g. `model alias =
+"default"`), `primary_metric`, `min_samples_per_variant`, `alpha`, `starts_at`, `ends_at`,
+`result jsonb`, timestamps.
+- A partial unique index allows one running experiment per `(project_id, match->>'alias')`.
+
+**experiment_variants**: `id`, `experiment_id FK`, `name`, `weight int` (basis points, summing to
+10000), `model_ref NULL`, `routing_policy_id NULL`, `prompt_version_id NULL`.
+- `UNIQUE(experiment_id, name)`.
+
+**experiment_assignments**: `request_id PK FK`, `experiment_id FK`, `variant_id FK`, `unit_id`,
+`bucket int`, `created_at`.
+- Index on `(experiment_id, variant_id, created_at)`.
+
+### 3.9 Caching, jobs, audit
+
+**semantic_cache_entries**: `id`, `organization_id`, `namespace bytea`, `context_hash bytea`,
+`embedding vector(384)`, `embedding_model`, `query_text_hash`, `response jsonb`, `source_request_id`,
+`hit_count`, `expires_at`, `created_at`.
+- B-tree index on `(organization_id, namespace, context_hash)` and HNSW index on `embedding
+  vector_cosine_ops`.
+- The vector dimension is fixed per embedding model. Changing the model needs a migration that
+  adds a new column or table, which is documented as such.
+
+**jobs**: `id`, `kind`, `payload jsonb`, `status CHECK IN
+('queued','running','retry','succeeded','failed','cancelled')`, `priority`, `run_after`,
+`attempts`, `max_attempts`, `locked_by`, `locked_until`, `last_error`, `organization_id NULL`,
+timestamps.
+- Partial index on `(status, run_after) WHERE status IN ('queued','retry')`.
+
+**audit_logs**: `id`, `organization_id NULL`, `actor_type CHECK IN
+('user','api_key','system')`, `actor_id`, `action` (e.g. `api_key.revoke`), `target_type`,
+`target_id`, `changes jsonb` (redacted before/after), `ip inet`, `user_agent`, `request_id`,
+`created_at`.
+- Index on `(organization_id, created_at DESC)`. Append-only: the app role has no
+  UPDATE or DELETE grant, except the retention job's role.
+
+## 4. Tenant isolation strategy
+
+- **Repository rule.** Every repository method for a tenant-owned table takes a `TenantContext` or
+  an `org_id`, and a shared `scoped(select(Model), ctx)` helper applies the
+  `organization_id = :org` filter. A test enumerates all tenant-owned models and asserts that each
+  has an `organization_id` column. Integration tests try cross-tenant access for every admin
+  endpoint.
+- **Redundant `organization_id` on child rows** (attempts, results, versions) lets a scoped query
+  filter without joins and allows a future move to RLS.
+- **Postgres RLS** is *planned* as defense in depth ([ADR-0010](adr/0010-tenant-isolation.md)). It
+  would use `SET LOCAL app.org_id` per transaction plus policies on tenant tables.
+
+## 5. Transactions
+
+- **Gateway finalization**: insert `requests`, `request_attempts`, `usage_records`,
+  `budget_reservations`, `experiment_assignments` and `request_payloads` in **one transaction**.
+- **Admin mutations**: domain change plus `audit_logs` insert in the same transaction.
+- **Evaluation results**: upserted one by one (`ON CONFLICT DO NOTHING`). The run summary is
+  written in the final transaction.
+- **Isolation level**: Read Committed by default. Price changes use `SERIALIZABLE` to close the old
+  version and insert the new one atomically, with retry on serialization failure.
+
+## 6. Growth and retention
+
+- `requests`, `request_attempts` and `usage_records` are append-heavy. They are designed for
+  monthly **range partitioning on `created_at`**, which is not enabled initially. The migration
+  path is documented: create a partitioned parent, attach the existing table as the first
+  partition, and have the worker create partitions ahead of time.
+- Retention, configured per org:
+  - `request_payloads` are purged by `expires_at`
+  - `requests` metadata is kept 400 days by default
+  - `audit_logs` are kept 365 days by default
+- Analytics read from `requests` and `usage_records` directly using the indexes above. A daily
+  rollup table (`usage_daily`) will be added only if Phase 9 query benchmarks show it is needed.

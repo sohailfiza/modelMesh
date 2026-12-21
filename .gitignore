@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local model caches
+.cache/
+fastembed_cache/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Benchmark outputs (commit curated results only under docs/benchmarks)
+benchmarks/results/
