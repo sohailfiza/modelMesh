@@ -1,0 +1,74 @@
+"""Application factory."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api import admin, ops
+from app.api.errors import install_error_handlers
+from app.core.redis import RedisClient
+from app.core.settings import Settings, get_settings
+from app.database.session import Database
+from app.observability.logging import configure_logging, get_logger
+from app.observability.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
+from app.observability.tracing import setup_tracing
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+log = get_logger("modelmesh")
+
+
+def expected_migration_head() -> str | None:
+    config = Config()
+    config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
+    return ScriptDirectory.from_config(config).get_current_head()
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.log_level, json_output=settings.log_json)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.settings = settings
+        app.state.db = Database(settings)
+        app.state.redis = RedisClient(settings)
+        app.state.expected_revision = expected_migration_head()
+        log.info("startup", env=settings.env, version=settings.version)
+        try:
+            yield
+        finally:
+            await app.state.redis.close()
+            await app.state.db.dispose()
+            log.info("shutdown")
+
+    app = FastAPI(
+        title="ModelMesh",
+        version=settings.version,
+        lifespan=lifespan,
+        docs_url="/docs" if settings.env != "prod" else None,
+        redoc_url=None,
+    )
+    # Starlette runs the last-added middleware first.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-ModelMesh-Request-ID", "X-Request-ID"],
+    )
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
+    app.add_middleware(RequestContextMiddleware, trust_proxy_headers=settings.trust_proxy_headers)
+
+    install_error_handlers(app)
+    app.include_router(ops.router)
+    app.include_router(admin.router)
+    setup_tracing(app, settings)
+    return app

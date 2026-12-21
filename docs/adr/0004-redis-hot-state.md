@@ -1,6 +1,6 @@
 # ADR-0004: Redis for hot state, Postgres as source of truth
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Rate limits, concurrency leases, budget counters and circuit-breaker state change on every request

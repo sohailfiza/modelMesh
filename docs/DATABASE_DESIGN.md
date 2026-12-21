@@ -1,11 +1,15 @@
 # ModelMesh — Database Design
 
-> Status: **Phase 0 proposal**. The schema is created by Alembic migrations, starting in Phase 1.
-> This document is updated with every migration that changes it.
+> Status: **Phase 1 implemented: §3.1 tenancy tables and `audit_logs`** (migration `0001`). The
+> other tables are still proposals and arrive with their phases. This document is updated with
+> every migration that changes it.
 
 ## 1. Conventions
 
-- **PostgreSQL 16** with the `pgvector` extension. `citext` is used for emails and slugs.
+- **PostgreSQL 16** with the `pgvector` extension (needed from Phase 5).
+- **Case-insensitive identifiers.** Emails are lowercased in the application and enforced with
+  `CHECK (email = lower(email))`. Slugs are restricted to `^[a-z0-9-]+$` by a CHECK. This
+  replaces the originally proposed `citext`, so the schema needs no contrib extension.
 - **Primary keys** are `uuid` (UUIDv7 generated in the app), so ids are time-ordered.
 - **Timestamps** are `timestamptz`. `created_at` defaults to `now()`. `updated_at` is maintained
   by the ORM.
@@ -80,10 +84,10 @@ Column lists show the important fields. The full definitions live in the migrati
 
 ### 3.1 Tenancy and identity
 
-**organizations**: `id`, `name`, `slug citext UNIQUE`, `settings jsonb` (cache defaults, payload
+**organizations**: `id`, `name`, `slug varchar(63) UNIQUE` (CHECK lowercase format), `settings jsonb` (cache defaults, payload
 logging mode, retention days, Redis failure mode), `created_at`, `updated_at`, `deleted_at`.
 
-**users**: `id`, `email citext UNIQUE`, `password_hash`, `display_name`, `is_platform_admin bool`,
+**users**: `id`, `email varchar(320) UNIQUE` (CHECK lowercase), `password_hash`, `display_name`, `is_platform_admin bool`,
 `last_login_at`, `deactivated_at`, timestamps.
 
 **memberships**: `id`, `organization_id FK`, `user_id FK`, `role CHECK IN

@@ -1,6 +1,6 @@
 # ADR-0003: OpenAI-compatible API with a `modelmesh` extension object
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Most client code already uses the OpenAI chat-completions shape. Gateway-specific controls

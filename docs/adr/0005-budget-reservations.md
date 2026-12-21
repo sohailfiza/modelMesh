@@ -1,6 +1,6 @@
 # ADR-0005: Budget reservation, settlement and release protocol
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 A naive budget check-then-charge lets N concurrent requests each see "budget remaining" and all

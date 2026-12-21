@@ -1,6 +1,6 @@
 # ADR-0002: Provider adapters on raw HTTPX instead of vendor SDKs
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 The gateway needs uniform control over timeouts, connection pools, retries (none hidden inside a

@@ -1,6 +1,6 @@
 # ADR-0009: Semantic cache with pgvector, local embeddings and final-turn matching
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Semantic caching saves cost, but it can return wrong answers if the match is too loose,

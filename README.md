@@ -12,12 +12,29 @@ Anthropic and Google Gemini. Planned capabilities:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phase 0 (architecture) complete. No application code yet.**
-> See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for what is implemented.
-> Only capabilities marked ✅ there exist.
+> **Status: Phase 1 (backend foundation) complete.** It includes auth, organizations, projects,
+> API keys, RBAC, the audit log, health checks and structured logging. The gateway and the LLM
+> features are not built yet. See
+> [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md). Only capabilities marked ✅
+> there exist.
+
+## Quick start
+
+```bash
+cp .env.example .env
+make up            # postgres + redis + migrations + API on http://localhost:8000
+docker compose exec -e MODELMESH_ADMIN_PASSWORD='choose-a-long-password' \
+    api python -m app.cli create-admin --email you@example.com --org-name "My Org"
+curl localhost:8000/ready
+```
+
+See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop, tests and
+troubleshooting.
 
 ## Design documents
 
+- [Implementation status](docs/IMPLEMENTATION_STATUS.md)
+- [Development guide](docs/DEVELOPMENT_GUIDE.md)
 - [High-level design](docs/HLD.md): architecture, module map, request lifecycle, failure modes,
   requirement gaps
 - [Low-level design](docs/LLD.md): interfaces and algorithms for providers, routing, reliability,

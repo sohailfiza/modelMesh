@@ -1,6 +1,6 @@
 # ADR-0001: Modular monolith with api and worker processes
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 The platform has many concerns (gateway, routing, billing, evaluation, and more), but it will be

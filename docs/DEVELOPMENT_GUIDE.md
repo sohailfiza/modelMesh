@@ -1,0 +1,98 @@
+# Development Guide
+
+## Prerequisites
+
+| Tool | Version | Notes |
+|---|---|---|
+| Docker + Compose v2 | recent | On WSL2, enable Docker Desktop's WSL integration for your distro |
+| [uv](https://docs.astral.sh/uv/) | ≥ 0.5 | Installs and pins Python 3.12 for the backend; system Python can stay as it is |
+| make | any | Optional; every target is a thin wrapper around the commands shown |
+
+## First run
+
+```bash
+cp .env.example .env          # optional: adjust host ports and secrets
+make up                       # builds the image, starts postgres + redis, runs migrations, starts the API
+docker compose exec -e MODELMESH_ADMIN_PASSWORD='choose-a-long-password' \
+    api python -m app.cli create-admin --email you@example.com --org-name "My Org"
+curl localhost:8000/ready     # {"status":"ready",...}
+```
+
+The interactive API docs are at http://localhost:8000/docs. They are disabled when `ENV=prod`.
+
+### Default host ports
+
+| Service | Host port | Variable |
+|---|---|---|
+| Postgres | 5432 | `POSTGRES_HOST_PORT` |
+| Redis | **6380** | `REDIS_HOST_PORT` (not 6379, so it doesn't clash with a locally installed Redis) |
+| API | 8000 | `API_HOST_PORT` |
+
+All ports bind to `127.0.0.1` only.
+
+## Backend loop (API running on the host)
+
+```bash
+make install                  # uv sync (creates backend/.venv with Python 3.12)
+make infra                    # postgres + redis only
+make migrate                  # alembic upgrade head against DATABASE_URL
+make dev                      # uvicorn with --reload on :8000
+```
+
+The settings defaults (`localhost:5432` for Postgres, `localhost:6380` for Redis) match the
+Compose ports. If you changed the host ports, set `DATABASE_URL` and `REDIS_URL` in
+`backend/.env`.
+
+## Tests
+
+```bash
+make infra                    # integration tests need postgres + redis
+make test                     # unit + integration
+make test-unit                # unit only; no services needed
+make check                    # lint + mypy + tests, i.e. what CI runs
+```
+
+- **Test database.** `modelmesh_test` is created by `infra/postgres/init/01-test-db.sql` when the
+  Postgres volume is first initialized. If your volume predates that script, run
+  `docker compose exec postgres createdb -U modelmesh modelmesh_test`.
+- **Reset per run.** At the start of each test session, the test database's `public` schema is
+  dropped and re-migrated. Tables are truncated after each test.
+- **Redis isolation.** Redis keys written by tests use a random per-run prefix and are deleted
+  after each test. The tests never flush a Redis database.
+- **Overriding targets.** Set `TEST_DATABASE_URL` and `TEST_REDIS_URL` to point at other instances.
+- **Test markers.**
+  - `integration`: applied automatically to `tests/integration/*`.
+  - `live`: real provider calls. These are excluded by default and need API keys (from Phase 2).
+
+## Migrations
+
+```bash
+cd backend
+uv run alembic revision --autogenerate -m "describe change"   # needs a migrated DB at head
+# review the generated file and fix anything autogenerate cannot express
+uv run alembic upgrade head
+```
+
+`tests/integration/test_migrations.py` fails if the ORM models and migrations drift apart. It also
+checks that the full downgrade and upgrade cycle works.
+
+## Conventions
+
+- Routers in `app/api/` only parse input, resolve auth, call one service and shape the response.
+  Business rules live in services.
+- Services commit explicitly (see LLD §2.3). Every admin mutation writes an `audit_logs` row in the
+  same transaction.
+- Tenant-owned queries always filter on `organization_id`. Other tenants' resources return 404,
+  never 403.
+- Never log secrets or prompt text. The redaction processor is a safety net, not a licence.
+- Ruff (lint and format) and strict MyPy must pass, both for `app/` and for `tests/`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `docker: command not found` in WSL | Docker Desktop → Settings → Resources → WSL Integration → enable your distro; then `wsl --shutdown` |
+| Port already allocated | Change `*_HOST_PORT` in `.env` |
+| `/ready` → `migrations: behind` | `make migrate`, or `docker compose run --rm migrate` |
+| Tests fail with `database "modelmesh_test" does not exist` | See the note about the test database under *Tests* |
+| Login returns 429 | The login throttle allows 10 attempts per minute per email and IP; wait 60 s |

@@ -1,6 +1,6 @@
 # ADR-0007: API key format and HMAC-SHA256 hashing
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 API keys are checked on every request, so verification must be fast. The keys are high-entropy

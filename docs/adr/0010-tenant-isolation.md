@@ -1,6 +1,6 @@
 # ADR-0010: Application-level tenant scoping; RLS deferred
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Cross-tenant data exposure is the most serious failure mode for this platform. Postgres RLS gives

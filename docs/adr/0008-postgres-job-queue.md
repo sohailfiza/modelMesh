@@ -1,6 +1,6 @@
 # ADR-0008: Postgres `SKIP LOCKED` job queue for background work
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Evaluation runs, reconciliation, reaping and retention need durable, retryable background

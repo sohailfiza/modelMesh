@@ -1,0 +1,73 @@
+"""Operator CLI.
+
+    python -m app.cli create-admin --email admin@example.com [--org-name "Acme"]
+
+The password is read from the MODELMESH_ADMIN_PASSWORD env var or prompted for (never an argv
+flag, which would leak into shell history and process listings).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import os
+import sys
+
+from sqlalchemy import select
+
+from app.audit.service import SYSTEM_ACTOR, RequestMeta
+from app.core.redis import RedisClient
+from app.core.settings import get_settings
+from app.database.models import User
+from app.database.session import Database
+from app.tenants.auth_service import AuthService
+from app.tenants.organizations import OrganizationService
+from app.tenants.principals import UserPrincipal
+
+
+async def _create_admin(email: str, org_name: str | None) -> int:
+    password = os.environ.get("MODELMESH_ADMIN_PASSWORD") or getpass.getpass("Password: ")
+    if len(password) < 12:
+        print("error: password must be at least 12 characters", file=sys.stderr)
+        return 2
+    settings = get_settings()
+    db, redis = Database(settings), RedisClient(settings)
+    try:
+        async with db.sessionmaker() as session:
+            existing = await session.scalar(select(User).where(User.email == email.lower()))
+            if existing is not None:
+                print(f"user {email} already exists", file=sys.stderr)
+                return 1
+            user = await AuthService(session, redis, settings).create_user(
+                email=email,
+                password=password,
+                display_name=None,
+                is_platform_admin=True,
+                actor=SYSTEM_ACTOR,
+            )
+            print(f"created platform admin {user.email} ({user.id})")
+            if org_name:
+                principal = UserPrincipal(user.id, user.email, True, RequestMeta())
+                org = await OrganizationService(session).create(principal, org_name, None)
+                print(f"created organization {org.slug} ({org.id}) with {user.email} as owner")
+    finally:
+        await redis.close()
+        await db.dispose()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="modelmesh")
+    sub = parser.add_subparsers(dest="command", required=True)
+    admin = sub.add_parser("create-admin", help="Create a platform admin user")
+    admin.add_argument("--email", required=True)
+    admin.add_argument("--org-name", help="Also create an organization owned by this user")
+    args = parser.parse_args(argv)
+    if args.command == "create-admin":
+        return asyncio.run(_create_admin(args.email, args.org_name))
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

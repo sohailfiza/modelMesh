@@ -1,6 +1,7 @@
 # ModelMesh — Low-Level Design
 
-> Status: **Phase 0 proposal**. The signatures below are contracts that implementation will follow.
+> Status: **§1, §2 and the tenancy and auth parts of §14 are implemented (Phase 1)**. The other
+> sections are design contracts for later phases. The signatures below are contracts that implementation will follow.
 > Where implementation deviates, this document is updated in the same change.
 
 ## 1. Backend package layout
@@ -16,7 +17,7 @@ backend/app/
 │   └── admin/               # /admin/v1/* routers (thin)
 ├── database/
 │   ├── base.py              # DeclarativeBase, naming conventions, mixins
-│   ├── session.py           # async engine + sessionmaker, unit-of-work helper
+│   ├── session.py           # async engine + sessionmaker; services commit explicitly
 │   └── models/              # ORM models, one file per aggregate
 ├── tenants/                 # orgs, projects, users, memberships, api keys, RBAC, access policies
 ├── providers/
@@ -64,7 +65,16 @@ secrets). Nested groups: `database`, `redis`, `security`, `providers.{openai,ant
 `gateway`, `cache`, `observability`. Secrets are typed `SecretStr`, which keeps them out of repr and
 logs.
 
-### 2.3 Errors
+### 2.3 Transactions
+
+Services own transaction boundaries and call `session.commit()` at the end of each use case. The
+request-scoped session dependency only closes the session, which rolls back anything left
+uncommitted. No ORM `relationship()`s are declared, so a service that inserts a parent and its
+children in one transaction calls `flush()` after adding the parent. Integrity errors are mapped
+to API errors only for the specific constraint expected (`core/db_errors.py`). Any other
+integrity error propagates as a 500, so bugs are not mislabeled as conflicts.
+
+### 2.4 Errors
 
 ```python
 class AppError(Exception):

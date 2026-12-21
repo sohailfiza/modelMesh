@@ -1,6 +1,6 @@
 # ADR-0012: OTel traces, prometheus_client metrics, structlog JSON logs
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 The project needs vendor-neutral tracing, Prometheus-compatible metrics, and correlated

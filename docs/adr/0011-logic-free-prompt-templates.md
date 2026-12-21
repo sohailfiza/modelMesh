@@ -1,6 +1,6 @@
 # ADR-0011: Logic-free prompt templates
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Prompt templates are edited by users and filled with variables that may come from end users.

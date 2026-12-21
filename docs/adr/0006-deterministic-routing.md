@@ -1,6 +1,6 @@
 # ADR-0006: Deterministic, pluggable routing strategies
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-22)
 
 ## Context
 Using an LLM to pick a model per request would add latency and cost, and it is not reproducible.

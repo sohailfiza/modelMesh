@@ -1,8 +1,7 @@
 # Architecture Decision Records
 
 Format: Context → Decision → Consequences → Alternatives considered. Status values: Proposed,
-Accepted, Superseded. Every ADR below is **Proposed (Phase 0)** until the architecture review
-approves it.
+Accepted, Superseded. All ADRs below were **accepted** at the Phase 0 architecture review (2026-12-22).
 
 | # | Title |
 |---|---|

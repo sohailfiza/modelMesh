@@ -33,3 +33,4 @@ fastembed_cache/
 
 # Benchmark outputs (commit curated results only under docs/benchmarks)
 benchmarks/results/
+coverage.xml

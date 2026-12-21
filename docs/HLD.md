@@ -1,7 +1,7 @@
 # ModelMesh — High-Level Design
 
-> Status: **Phase 0 proposal**. Nothing described here is implemented yet. See
-> [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for what exists.
+> Status: **approved design; implementation in progress**. See
+> [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for what exists today.
 
 ## 1. Purpose
 
