@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import NotFoundError
 from app.core.pagination import decode_cursor, encode_cursor
-from app.database.models import RequestAttempt, RequestLog, UsageRecord
+from app.database.models import RequestAttempt, RequestLog, RequestPayload, UsageRecord
 
 
 def _summary(r: RequestLog) -> dict[str, Any]:
@@ -80,8 +80,15 @@ async def list_requests(
 
 
 async def get_request(
-    session: AsyncSession, *, organization_id: uuid.UUID, request_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    request_id: uuid.UUID,
+    include_payload: bool = False,
 ) -> dict[str, Any]:
+    """One request with attempts and usage. ``payload`` is the stored prompt and response when
+    payload logging was on for it and ``include_payload`` (developer role or above) is set;
+    otherwise ``null``. ``payload_stored`` says whether one exists, for every role."""
     row = await session.scalar(
         select(RequestLog).where(
             RequestLog.id == request_id, RequestLog.organization_id == organization_id
@@ -101,8 +108,21 @@ async def get_request(
             select(UsageRecord).where(UsageRecord.request_id == row.id).order_by(UsageRecord.id)
         )
     ).all()
+    payload = await session.scalar(
+        select(RequestPayload).where(
+            RequestPayload.request_id == row.id, RequestPayload.organization_id == organization_id
+        )
+    )
     return {
         **_summary(row),
+        "payload_stored": payload is not None,
+        "payload": {
+            "request": payload.request_body,
+            "response": payload.response_body,
+            "expires_at": payload.expires_at.isoformat(),
+        }
+        if payload is not None and include_payload
+        else None,
         "client_request_id": row.client_request_id,
         "end_user": row.end_user,
         "error_type": row.error_type,

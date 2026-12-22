@@ -120,3 +120,25 @@ class RequestAttempt(Base):
     retry_delay_ms: Mapped[int | None] = mapped_column(Integer)
     possibly_billed: Mapped[bool] = mapped_column(server_default=text("false"))
     started_at: Mapped[datetime]
+
+
+class RequestPayload(CreatedAt, Base):
+    """Opt-in copy of a request's prompt and response (secret patterns redacted, long strings
+    truncated). Written only when the project's or organization's ``payload_logging`` is
+    enabled; deleted by ``retention.purge`` after ``expires_at`` and with its request row."""
+
+    __tablename__ = "request_payloads"
+    __table_args__ = (
+        Index("ix_request_payloads_expires_at", "expires_at"),
+        Index("ix_request_payloads_org", "organization_id"),
+    )
+
+    request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("requests.id", ondelete="CASCADE"), primary_key=True
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    request_body: Mapped[dict[str, Any]]
+    response_body: Mapped[dict[str, Any] | None]
+    expires_at: Mapped[datetime]

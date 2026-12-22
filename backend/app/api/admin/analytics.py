@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Query
 
 from app.api.deps import OrgAccessDep, SessionDep
+from app.tenants.rbac import Role
 from app.usage import analytics
 from app.usage.analytics import Filters, GroupBy, Window
 from app.usage.requests import get_request, list_requests
@@ -152,4 +153,9 @@ async def requests_list(
 async def requests_get(
     request_id: uuid.UUID, access: OrgAccessDep, session: SessionDep
 ) -> dict[str, Any]:
-    return await get_request(session, organization_id=access.organization_id, request_id=request_id)
+    return await get_request(
+        session,
+        organization_id=access.organization_id,
+        request_id=request_id,
+        include_payload=access.role.at_least(Role.DEVELOPER),
+    )

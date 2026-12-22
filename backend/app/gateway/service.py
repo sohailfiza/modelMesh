@@ -37,6 +37,7 @@ from app.experiments.assign import Assignment, ExperimentAssigner
 from app.gateway.admission import AdmissionControl, BudgetSession
 from app.gateway.errors import execution_error
 from app.gateway.idempotency import IdempotencyStore, StoredResponse, fingerprint
+from app.gateway.payloads import PayloadPolicy, PayloadPolicyStore, build_record
 from app.gateway.request_log import RequestLogEntry, RequestLogWriter, UsageRow
 from app.gateway.responses import (
     SSE_DONE,
@@ -134,6 +135,9 @@ class _Prepared:
     settled: bool = False
     prompt: ResolvedPrompt | None = None
     assignment: Assignment | None = None
+    payload_policy: PayloadPolicy = field(default_factory=PayloadPolicy)
+    response_content: str | None = None
+    response_finish: str | None = None
 
 
 def required_capabilities(body: GatewayChatRequest, canonical: ChatRequest) -> frozenset[str]:
@@ -196,6 +200,7 @@ class ChatCompletionService:
         cache: ResponseCache | None = None,
         prompts: PromptResolver | None = None,
         experiments: ExperimentAssigner | None = None,
+        payloads: PayloadPolicyStore | None = None,
     ) -> None:
         self._settings = settings
         self._catalog = catalog
@@ -208,6 +213,7 @@ class ChatCompletionService:
         self._cache = cache
         self._prompts = prompts
         self._experiments = experiments
+        self._payloads = payloads
 
     # --- shared preparation ---------------------------------------------------------------
 
@@ -286,6 +292,11 @@ class ChatCompletionService:
         )
         effective, requested, prompt, assignment = await self._resolve(body, ctx)
         canonical = effective.to_canonical()
+        payload_policy = (
+            await self._payloads.get(p.organization_id, p.project_id)
+            if self._payloads is not None and ctx.source == "gateway"
+            else PayloadPolicy()
+        )
         set_attributes(
             modelmesh__requested_model=requested,
             modelmesh__prompt_version_id=str(prompt.version_id) if prompt is not None else None,
@@ -300,6 +311,7 @@ class ChatCompletionService:
             verbose_route=options.debug,
             prompt=prompt,
             assignment=assignment,
+            payload_policy=payload_policy,
             entry=RequestLogEntry(
                 id=ctx.request_id,
                 organization_id=p.organization_id,
@@ -700,6 +712,14 @@ class ChatCompletionService:
         GATEWAY_REQUESTS.labels(
             endpoint=ENDPOINT, status=e.status, stream=str(e.stream).lower()
         ).inc()
+        if prep.payload_policy.enabled:
+            e.payload = build_record(
+                prep.payload_policy,
+                prep.body.model_dump(mode="json", exclude_none=True),
+                content=prep.response_content,
+                finish_reason=prep.response_finish,
+                status=e.status,
+            )
         await self._request_log.write(e)
 
     # --- non-streaming --------------------------------------------------------------------
@@ -761,6 +781,7 @@ class ChatCompletionService:
             ),
             self._headers(prep, cand, attempts),
         )
+        prep.response_content, prep.response_finish = resp.content, resp.finish_reason.value
         await self._finish(prep)
         await self._cache_store(prep, cand, resp.content, resp.finish_reason, usage)
         await self._idempotent_complete(prep, fp, response)
@@ -792,6 +813,7 @@ class ChatCompletionService:
             ),
             self._hit_headers(prep, cand),
         )
+        prep.response_content, prep.response_finish = hit.content, hit.finish_reason
         await self._finish(prep)
         await self._idempotent_complete(prep, fp, response)
         return response
@@ -876,6 +898,7 @@ class ChatCompletionService:
             frames.append(sse(final))
         frames.append(SSE_DONE)
         prep.entry.ttft_ms = int((time.monotonic() - prep.started) * 1000)
+        prep.response_content, prep.response_finish = hit.content, hit.finish_reason
         await self._finish(prep)
 
         async def replay() -> AsyncIterator[bytes]:
@@ -957,6 +980,9 @@ class ChatCompletionService:
                 if cancelled:
                     prep.entry.status = "cancelled"
                     prep.entry.http_status = 499
+                if acc.text:
+                    prep.response_content = acc.text
+                    prep.response_finish = acc.finish_reason.value if acc.finish_reason else None
                 await self._finish(prep, error=app_error)
 
 

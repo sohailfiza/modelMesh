@@ -16,6 +16,7 @@ from app.database.session import Database
 from app.experiments.assign import ExperimentAssigner
 from app.gateway.admission import AdmissionControl
 from app.gateway.idempotency import IdempotencyStore
+from app.gateway.payloads import PayloadPolicyStore
 from app.gateway.request_log import RequestLogWriter
 from app.gateway.service import ChatCompletionService
 from app.prompts.resolver import PromptResolver
@@ -43,6 +44,7 @@ class Gateway:
     cache: ResponseCache
     prompts: PromptResolver
     experiments: ExperimentAssigner
+    payloads: PayloadPolicyStore
 
     def invalidate_caches(self) -> None:
         self.catalog.invalidate()
@@ -52,6 +54,7 @@ class Gateway:
         self.cache.invalidate()
         self.prompts.invalidate()
         self.experiments.invalidate()
+        self.payloads.invalidate()
 
 
 def build_gateway(
@@ -80,6 +83,7 @@ def build_gateway(
     )
     prompts = PromptResolver(db.sessionmaker, settings.prompt_cache_ttl_s)
     experiments = ExperimentAssigner(db.sessionmaker, settings.experiment_cache_ttl_s)
+    payloads = PayloadPolicyStore(db.sessionmaker, settings.cache_config_ttl_s)
     chat = ChatCompletionService(
         settings=settings,
         catalog=catalog,
@@ -94,6 +98,7 @@ def build_gateway(
         cache=cache,
         prompts=prompts,
         experiments=experiments,
+        payloads=payloads,
     )
     return Gateway(
         catalog,
@@ -108,4 +113,5 @@ def build_gateway(
         cache,
         prompts,
         experiments,
+        payloads,
     )

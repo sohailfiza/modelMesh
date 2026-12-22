@@ -22,6 +22,7 @@ from app.observability.logging import get_logger
 from app.observability.metrics import CACHE_STORE_ROWS_EXPIRED
 from app.observability.tracing import install_tracer_provider
 from app.providers.registry import ProviderRegistry
+from app.retention.purge import purge
 from app.workers.queue import ClaimedJob, JobQueue
 from app.workers.worker import Handler, Recurring, Worker
 
@@ -48,12 +49,16 @@ def build_handlers(db: Database, gateway: Gateway) -> Mapping[str, Handler]:
             gateway.experiments.invalidate()
             log.info("experiments_completed_at_end", count=completed)
 
+    async def purge_retention(job: ClaimedJob) -> None:
+        await purge(db.sessionmaker)
+
     return {
         EVAL_JOB: executor.handle,
         "budget.reap": reap,
         "budget.reconcile": reconcile,
         "cache.purge_expired": purge_cache,
         "experiments.complete_expired": expire_experiments,
+        "retention.purge": purge_retention,
     }
 
 
@@ -65,6 +70,7 @@ def recurring_jobs(settings: Settings) -> list[Recurring]:
         Recurring("budget.reconcile", settings.budget_reconcile_interval_s),
         Recurring("cache.purge_expired", settings.cache_purge_interval_s),
         Recurring("experiments.complete_expired", settings.experiment_expiry_interval_s),
+        Recurring("retention.purge", settings.retention_purge_interval_s),
     ]
 
 

@@ -1,7 +1,8 @@
 """Persists one ``requests`` row with its ``request_attempts``, ``usage_records``, budget
 reservation outcome and budget alerts in a single transaction (DATABASE_DESIGN §5).
 
-Prompt and completion text is never stored here (payload logging is opt-in, Phase 9).
+Prompt and completion text is stored only when payload logging is enabled for the tenant
+(``app.gateway.payloads``), in ``request_payloads``.
 A failed write is logged and counted but does not fail the client response: the provider has
 already produced (and possibly billed) the answer by the time we write.
 """
@@ -26,9 +27,11 @@ from app.database.models import (
     ExperimentAssignment,
     RequestAttempt,
     RequestLog,
+    RequestPayload,
     UsageRecord,
 )
 from app.experiments.assign import Assignment
+from app.gateway.payloads import PayloadRecord
 from app.observability.logging import get_logger
 from app.observability.metrics import REQUEST_LOG_FAILURES
 from app.reliability.executor import AttemptRecord
@@ -87,6 +90,7 @@ class RequestLogEntry:
     attempts: list[AttemptRecord] = field(default_factory=list)
     usage: list[UsageRow] = field(default_factory=list)
     reservation: Reservation | None = None
+    payload: PayloadRecord | None = None
 
 
 class RequestLogWriter:
@@ -164,6 +168,16 @@ class RequestLogWriter:
                 )
                 await session.flush()  # attempts before usage rows that reference them
                 await self._add_usage_and_budget(session, e)
+                if e.payload is not None:
+                    session.add(
+                        RequestPayload(
+                            request_id=e.id,
+                            organization_id=e.organization_id,
+                            request_body=e.payload.request_body,
+                            response_body=e.payload.response_body,
+                            expires_at=e.payload.expires_at,
+                        )
+                    )
                 await session.commit()
             return True
         except (SQLAlchemyError, OSError) as exc:

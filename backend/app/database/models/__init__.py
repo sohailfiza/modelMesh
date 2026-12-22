@@ -20,7 +20,7 @@ from app.database.models.experiments import (
 from app.database.models.jobs import Job
 from app.database.models.policies import AccessPolicy, RoutingPolicy
 from app.database.models.prompts import Prompt, PromptLabel, PromptVersion
-from app.database.models.requests import RequestAttempt, RequestLog
+from app.database.models.requests import RequestAttempt, RequestLog, RequestPayload
 from app.database.models.tenancy import (
     ApiKey,
     Membership,
@@ -68,6 +68,7 @@ __all__ = [
     "RequestAttempt",
     "RequestFeedback",
     "RequestLog",
+    "RequestPayload",
     "RoutingPolicy",
     "SemanticCacheEntry",
     "UsageRecord",
@@ -83,6 +84,7 @@ TENANT_SCOPED_TABLES = frozenset(
         "access_policies",
         "requests",
         "request_attempts",
+        "request_payloads",
         "usage_records",
         "budget_allocations",
         "budget_reservations",

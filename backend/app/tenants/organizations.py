@@ -18,6 +18,7 @@ from app.core.errors import ConflictError, InvalidRequestError, NotFoundError, P
 from app.core.ids import uuid7
 from app.core.time import utcnow
 from app.database.models import Membership, Organization, User
+from app.gateway.payloads import PayloadLoggingSettings
 from app.tenants.principals import OrgAccess, UserPrincipal
 from app.tenants.rbac import Role
 from app.tenants.schemas import MemberOut, OrganizationUpdate
@@ -25,8 +26,19 @@ from app.tenants.slugs import slugify
 
 # Org settings keys accepted through the API. Keys with a schema are validated on write.
 ALLOWED_ORG_SETTINGS = frozenset(
-    {"payload_logging", "retention_days", "redis_failure_mode", "budget_fail_open", "cache"}
+    {
+        "payload_logging",
+        "retention_days",
+        "audit_retention_days",
+        "redis_failure_mode",
+        "budget_fail_open",
+        "cache",
+    }
 )
+
+# Retention bounds. Request logs must outlive a monthly budget period (reconciliation reads the
+# current month's usage records); audit logs are kept at least 90 days.
+RETENTION_BOUNDS = {"retention_days": (31, 3650), "audit_retention_days": (90, 3650)}
 
 
 def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -39,6 +51,28 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise InvalidRequestError(
                 f"Invalid settings.cache: {exc.errors()[0]['msg']}.", param="settings.cache"
             ) from exc
+    if "payload_logging" in out:
+        try:
+            out["payload_logging"] = PayloadLoggingSettings.model_validate(
+                out["payload_logging"]
+            ).model_dump()
+        except ValidationError as exc:
+            raise InvalidRequestError(
+                f"Invalid settings.payload_logging: {exc.errors()[0]['msg']}.",
+                param="settings.payload_logging",
+            ) from exc
+    for key, (low, high) in RETENTION_BOUNDS.items():
+        value = out.get(key)
+        if (
+            key in out
+            and value is not None
+            and (isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high)
+        ):
+            raise InvalidRequestError(
+                f"settings.{key} must be null (keep indefinitely) or an integer from {low} to "
+                f"{high}.",
+                param=f"settings.{key}",
+            )
     if "budget_fail_open" in out and not isinstance(out["budget_fail_open"], bool):
         raise InvalidRequestError(
             "settings.budget_fail_open must be a boolean.", param="settings.budget_fail_open"

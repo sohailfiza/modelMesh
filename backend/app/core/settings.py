@@ -136,6 +136,7 @@ class Settings(BaseSettings):
     job_lease_s: float = Field(default=60.0, ge=5)
     worker_recurring_enabled: bool = True  # schedule budget/cache maintenance jobs
     cache_purge_interval_s: float = Field(default=600.0, gt=0)
+    retention_purge_interval_s: float = Field(default=3600.0, gt=0)
     worker_metrics_port: int = Field(default=9101, ge=0, le=65535)  # 0 = no metrics server
 
     # --- Observability --------------------------------------------------------------------

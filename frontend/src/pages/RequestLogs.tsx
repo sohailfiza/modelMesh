@@ -220,6 +220,24 @@ function RequestDetailModal({
               <JsonBlock value={d.routing_decision} />
             </div>
           )}
+          <div>
+            <h3 className="mb-2 text-sm font-semibold">Prompt and response</h3>
+            {d.payload ? (
+              <div className="space-y-2">
+                <p className="text-xs text-ink-2">
+                  Secret-looking values are redacted and long text is truncated. Deleted after {dt(d.payload.expires_at)}.
+                </p>
+                <JsonBlock value={d.payload.request} />
+                {d.payload.response && <JsonBlock value={d.payload.response} />}
+              </div>
+            ) : (
+              <p className="text-sm text-ink-2">
+                {d.payload_stored
+                  ? 'Stored, but reading payloads requires the developer role.'
+                  : 'Not stored. Payload logging is off for this project (settings.payload_logging).'}
+              </p>
+            )}
+          </div>
         </div>
       )}
     </Modal>

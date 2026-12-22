@@ -324,6 +324,14 @@ export interface RequestDetail extends RequestSummary {
   cached_input_tokens: number | null
   routing_decision: Record<string, unknown> | null
   metadata: Record<string, unknown> | null
+  /** True when payload logging stored this request's prompt and response. */
+  payload_stored: boolean
+  /** The stored payload; null for viewers or when none was stored. */
+  payload: {
+    request: Record<string, unknown>
+    response: Record<string, unknown> | null
+    expires_at: string
+  } | null
   attempts: {
     attempt_no: number
     provider: string

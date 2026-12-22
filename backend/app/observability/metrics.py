@@ -122,3 +122,8 @@ JOB_DURATION = Histogram(
 EVAL_RESULTS = Counter(
     "mm_eval_results_total", "Evaluation (case, target) results written.", ["outcome"]
 )
+RETENTION_ROWS_DELETED = Counter(
+    "mm_retention_rows_deleted_total",
+    "Rows deleted by the retention job (requests cascade to attempts, usage and payloads).",
+    ["table"],
+)

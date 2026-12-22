@@ -34,20 +34,20 @@ def redact_value(value: str) -> str:
     return value
 
 
-def redact_obj(obj: Any, depth: int) -> Any:
-    if depth > _MAX_DEPTH:
+def redact_obj(obj: Any, depth: int, *, max_depth: int = _MAX_DEPTH) -> Any:
+    if depth > max_depth:
         return obj
     if isinstance(obj, Mapping):
         return {
             k: (
                 REDACTED
                 if isinstance(k, str) and _SENSITIVE_KEY.search(k)
-                else redact_obj(v, depth + 1)
+                else redact_obj(v, depth + 1, max_depth=max_depth)
             )
             for k, v in obj.items()
         }
     if isinstance(obj, list | tuple):
-        return [redact_obj(v, depth + 1) for v in obj]
+        return [redact_obj(v, depth + 1, max_depth=max_depth) for v in obj]
     if isinstance(obj, str):
         return redact_value(obj)
     return obj
