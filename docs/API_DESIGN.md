@@ -353,17 +353,26 @@ Organization and project `settings.cache` (`mode`, `ttl_s`, `semantic_threshold`
 | `PUT .../prompts/{id}/labels/{label}` `{version}` (rollback = move label) | D |
 | `POST .../versions/{v}/test` `{variables, model?}` (runs once; recorded as `source=prompt_test`) | D |
 
-### Evaluation
+### Evaluation (implemented, Phase 6)
+
+All paths are under `/admin/v1/orgs/{org_id}`. Any org member (V) can read. Creating datasets,
+versions and runs, and cancelling runs, needs developer (D) or higher. Projects belonging to
+another organization return 404. See [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md) for the
+payload shapes.
 
 | Method & path | Role |
 |---|---|
-| `GET/POST /orgs/{org_id}/projects/{pid}/datasets` | V/D |
-| `POST .../datasets/{id}/versions` (JSONL upload or JSON array) | D |
-| `GET .../datasets/{id}/versions/{v}/cases` | V |
-| `GET/POST /orgs/{org_id}/projects/{pid}/eval-runs` · `GET .../{run_id}` · `POST .../{run_id}/cancel` | V/D |
-| `GET .../eval-runs/{run_id}/results` (paginated per case/target) | V |
-| `GET .../eval-runs/{run_id}/report` (aggregates, CIs, pairwise comparisons, limitations) | V |
-| `GET /orgs/{org_id}/metrics` (available metric plugins and their config schemas) | V |
+| `GET /metrics`: the available metrics, each with `kind`, `requires_reference`, `model_graded` and its config JSON Schema | V |
+| `GET /projects/{pid}/datasets` (with latest version) · `POST` `{name, description?, task_type?}` (409 `dataset_name_taken`) | V / D |
+| `GET /projects/{pid}/datasets/{id}`: dataset with all versions | V |
+| `POST /projects/{pid}/datasets/{id}/versions` `{cases: [{input: {messages}\|{prompt}, reference?, external_id?, metadata?}], notes?}`, at most 10,000 cases. Returns 409 `dataset_version_unchanged` if the content hash equals the latest version's | D |
+| `GET /projects/{pid}/datasets/{id}/versions/{v}/cases?limit&cursor` | V |
+| `GET /projects/{pid}/eval-runs?limit&cursor` | V |
+| `POST /projects/{pid}/eval-runs` `{name, dataset_id, dataset_version?, targets: [{label, model, params?}], metrics: [{name, config?}], repetitions?, concurrency?, max_cost_usd?}`. Targets and the judge model are dry-routed before anything is stored; an unroutable model returns 400 naming the offending `param` | D |
+| `GET /projects/{pid}/eval-runs/{run_id}`: status, progress (`completed_pairs`/`total_pairs`), cost, targets | V |
+| `POST /projects/{pid}/eval-runs/{run_id}/cancel`: a queued run is cancelled immediately; a running run stops at the next check. 409 if already finished | D |
+| `GET /projects/{pid}/eval-runs/{run_id}/results?target_id&failed_only&limit&cursor` | V |
+| `GET /projects/{pid}/eval-runs/{run_id}/report`: per-target aggregates with CIs, pairwise comparisons, limitations and methodology. Stored when the run finishes; computed live while it is running | V |
 
 ### Experiments
 

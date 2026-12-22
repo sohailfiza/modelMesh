@@ -30,6 +30,10 @@ migrate: ## Apply migrations to the local database
 dev: ## Run the API locally with reload (needs `make infra`)
 	$(UV) uvicorn app.main:create_app --factory --reload --port 8000
 
+.PHONY: worker
+worker: ## Run the background job worker locally (evaluation runs, maintenance)
+	$(UV) python -m app.cli worker
+
 .PHONY: create-admin
 create-admin: ## Create a platform admin: make create-admin EMAIL=you@example.com
 	$(UV) python -m app.cli create-admin --email $(EMAIL)

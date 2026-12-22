@@ -57,6 +57,7 @@ class RequestLogEntry:
     endpoint: str
     requested_model: str
     stream: bool
+    source: str = "gateway"  # gateway | evaluation | prompt_test
     status: str = "success"
     http_status: int = 200
     client_request_id: str | None = None
@@ -99,6 +100,7 @@ class RequestLogWriter:
                         project_id=e.project_id,
                         api_key_id=e.api_key_id,
                         end_user=e.end_user,
+                        source=e.source,
                         endpoint=e.endpoint,
                         requested_model=e.requested_model,
                         routing_policy_id=e.routing_policy_id,
@@ -162,6 +164,7 @@ class RequestLogWriter:
                 organization_id=e.organization_id,
                 project_id=e.project_id,
                 api_key_id=e.api_key_id,
+                source=e.source,
                 provider=u.provider,
                 model_id=u.model_id,
                 input_tokens=u.input_tokens,

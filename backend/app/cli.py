@@ -95,6 +95,15 @@ async def _budgets_maintenance() -> int:
     return 0
 
 
+async def _worker(once: bool) -> int:
+    from app.observability.logging import configure_logging
+    from app.workers.runtime import run_worker
+
+    settings = get_settings()
+    configure_logging(settings.log_level, json_output=settings.log_json)
+    return await run_worker(settings, once=once)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="modelmesh")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -105,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "budgets-maintenance", help="Expire abandoned reservations and reconcile budget counters"
     )
+    worker = sub.add_parser("worker", help="Run the background job worker")
+    worker.add_argument("--once", action="store_true", help="Run at most one job, then exit")
     args = parser.parse_args(argv)
     if args.command == "create-admin":
         return asyncio.run(_create_admin(args.email, args.org_name))
@@ -112,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_sync_catalog())
     if args.command == "budgets-maintenance":
         return asyncio.run(_budgets_maintenance())
+    if args.command == "worker":
+        return asyncio.run(_worker(args.once))
     return 1
 
 

@@ -124,6 +124,23 @@
       }
     },
     {
+      "provider": "mock",
+      "name": "judge",
+      "provider_model_id": "judge",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 256,
+      "pricing": {
+        "input_per_mtok": "0.05",
+        "output_per_mtok": "0.10",
+        "notes": "synthetic"
+      }
+    },
+    {
       "provider": "openai",
       "name": "gpt-5.4-mini",
       "provider_model_id": "gpt-5.4-mini",

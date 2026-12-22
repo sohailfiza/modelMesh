@@ -12,15 +12,17 @@ Anthropic and Google Gemini. Planned capabilities:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phases 0–5 complete.** Implemented so far:
+> **Status: Phases 0–6 complete.** Implemented so far:
 > - auth, tenancy, RBAC and the audit log
 > - OpenAI, Anthropic and Gemini adapters (mock-tested; not yet run against the live APIs)
 > - the unified chat API with streaming
 > - deterministic routing, retries, circuit breakers and fallback
 > - usage and cost accounting, Redis rate limits, budget reservations, and analytics
 > - exact (Redis) and semantic (pgvector + local embeddings) response caching
+> - the evaluation engine: versioned datasets, multi-model runs on a Postgres job queue,
+>   deterministic metrics, LLM-as-a-judge, and statistical comparison reports
 >
-> Evaluation, experiments, the dashboard and full tracing are not built yet. See
+> Experiments, prompt management, the dashboard and full tracing are not built yet. See
 > [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): only capabilities marked ✅
 > there exist.
 
@@ -28,7 +30,7 @@ Anthropic and Google Gemini. Planned capabilities:
 
 ```bash
 cp .env.example .env
-make up            # postgres + redis + migrations + API on http://localhost:8000
+make up            # postgres + redis + migrations + API (http://localhost:8000) + worker
 docker compose exec -e MODELMESH_ADMIN_PASSWORD='choose-a-long-password' \
     api python -m app.cli create-admin --email you@example.com --org-name "My Org"
 curl localhost:8000/ready
@@ -52,6 +54,9 @@ Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` to enable real pro
 catalog already contains one or two current models per vendor, with prices sourced from each
 vendor's pricing page (see [Cost accounting](docs/COST_ACCOUNTING.md)); more can be registered
 with `POST /admin/v1/models`. Real requests are billed by the vendor.
+
+Evaluation runs are executed by the `worker` service (`make worker` runs one locally). See
+[Evaluation engine](docs/EVALUATION_ENGINE.md) for creating a dataset and comparing models.
 
 See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop, tests and
 troubleshooting.

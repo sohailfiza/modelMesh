@@ -36,9 +36,12 @@ class OrgAccess:
 
 @dataclass(frozen=True, slots=True)
 class ApiKeyPrincipal:
-    """The tenant context of a gateway request (TenantContext in the design docs)."""
+    """The tenant context of a gateway request (TenantContext in the design docs).
 
-    api_key_id: uuid.UUID
+    ``api_key_id`` is None for internal callers (evaluation runs, prompt tests) that act for a
+    project without an API key."""
+
+    api_key_id: uuid.UUID | None
     organization_id: uuid.UUID
     project_id: uuid.UUID
     scopes: frozenset[str]

@@ -37,7 +37,11 @@ make install                  # uv sync (creates backend/.venv with Python 3.12)
 make infra                    # postgres + redis only
 make migrate                  # alembic upgrade head against DATABASE_URL
 make dev                      # uvicorn with --reload on :8000
+make worker                   # job worker: evaluation runs and recurring maintenance
 ```
+
+Evaluation runs stay `queued` until a worker is running. `python -m app.cli worker --once`
+processes the jobs that are ready and exits, which is handy when debugging a handler.
 
 The settings defaults (`localhost:5432` for Postgres, `localhost:6380` for Redis) match the
 Compose ports. If you changed the host ports, set `DATABASE_URL` and `REDIS_URL` in

@@ -123,6 +123,14 @@ class Settings(BaseSettings):
     embedding_cache_dir: str | None = None
     embedding_warmup: bool = True
 
+    # --- Background worker and job queue (LLD §13) ---
+    worker_concurrency: int = Field(default=2, ge=1, le=32)  # jobs run at once per worker
+    worker_poll_interval_s: float = Field(default=1.0, gt=0)
+    job_lease_s: float = Field(default=60.0, ge=5)
+    worker_recurring_enabled: bool = True  # schedule budget/cache maintenance jobs
+    cache_purge_interval_s: float = Field(default=600.0, gt=0)
+    worker_metrics_port: int = Field(default=9101, ge=0, le=65535)  # 0 = no metrics server
+
     # --- Observability --------------------------------------------------------------------
     log_level: str = "INFO"
     log_json: bool = True

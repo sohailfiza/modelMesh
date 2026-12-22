@@ -3,6 +3,15 @@
 from app.database.models.audit import AuditLog
 from app.database.models.cache import SemanticCacheEntry
 from app.database.models.catalog import LLMModel, ModelPricing, Provider
+from app.database.models.evaluation import (
+    EvaluationCase,
+    EvaluationDataset,
+    EvaluationDatasetVersion,
+    EvaluationResult,
+    EvaluationRun,
+    EvaluationRunTarget,
+)
+from app.database.models.jobs import Job
 from app.database.models.policies import AccessPolicy, RoutingPolicy
 from app.database.models.requests import RequestAttempt, RequestLog
 from app.database.models.tenancy import (
@@ -28,6 +37,13 @@ __all__ = [
     "BudgetAlert",
     "BudgetAllocation",
     "BudgetReservation",
+    "EvaluationCase",
+    "EvaluationDataset",
+    "EvaluationDatasetVersion",
+    "EvaluationResult",
+    "EvaluationRun",
+    "EvaluationRunTarget",
+    "Job",
     "LLMModel",
     "LimitPolicy",
     "Membership",
@@ -58,7 +74,13 @@ TENANT_SCOPED_TABLES = frozenset(
         "budget_reservations",
         "budget_alerts",
         "semantic_cache_entries",
+        "evaluation_datasets",
+        "evaluation_dataset_versions",
+        "evaluation_cases",
+        "evaluation_runs",
+        "evaluation_run_targets",
+        "evaluation_results",
     }
 )
 # Tables with a nullable organization_id: NULL = platform-wide row, otherwise tenant-owned.
-PLATFORM_OR_TENANT_TABLES = frozenset({"audit_logs", "routing_policies", "limit_policies"})
+PLATFORM_OR_TENANT_TABLES = frozenset({"audit_logs", "routing_policies", "limit_policies", "jobs"})

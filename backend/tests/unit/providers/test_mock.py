@@ -131,4 +131,4 @@ def test_modifiers_combine() -> None:
 
 
 async def test_list_models(mock: MockProvider) -> None:
-    assert [m.id for m in await mock.list_models()] == ["echo", "lorem", "json"]
+    assert [m.id for m in await mock.list_models()] == ["echo", "lorem", "json", "judge"]

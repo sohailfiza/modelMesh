@@ -108,3 +108,17 @@ CACHE_SIMILARITY = Histogram(
 CACHE_STORE_ROWS_EXPIRED = Counter(
     "mm_cache_semantic_rows_expired_total", "Expired semantic cache rows deleted by maintenance."
 )
+JOBS_PROCESSED = Counter(
+    "mm_jobs_processed_total",
+    "Background jobs finished, by kind and outcome (succeeded | retry | failed | lost).",
+    ["kind", "outcome"],
+)
+JOB_DURATION = Histogram(
+    "mm_job_duration_seconds",
+    "Background job handler duration.",
+    ["kind"],
+    buckets=(0.1, 0.5, 1, 5, 15, 60, 300, 900, 3600),
+)
+EVAL_RESULTS = Counter(
+    "mm_eval_results_total", "Evaluation (case, target) results written.", ["outcome"]
+)

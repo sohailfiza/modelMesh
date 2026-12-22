@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
@@ -84,12 +84,19 @@ ENDPOINT = "chat.completions"
 ROUTE_HEADER_MAX = 256
 
 
+RequestSource = Literal["gateway", "evaluation", "prompt_test"]
+
+
 @dataclass(frozen=True, slots=True)
 class GatewayContext:
     principal: ApiKeyPrincipal
     request_id: uuid.UUID
     client_request_id: str | None = None
     idempotency_key: str | None = None
+    # Internal callers (evaluation, prompt tests) skip rate limits and the response cache: their
+    # concurrency is bounded by their own configuration and they must observe the real model.
+    # Budgets, routing, reliability and accounting apply to every source.
+    source: RequestSource = "gateway"
 
 
 @dataclass(slots=True)
@@ -217,24 +224,30 @@ class ChatCompletionService:
                 endpoint=ENDPOINT,
                 requested_model=body.model,
                 stream=body.stream,
+                source=ctx.source,
                 client_request_id=ctx.client_request_id,
                 end_user=body.user,
                 metadata=dict(options.metadata or {}),
             ),
         )
 
-    async def _route(self, prep: _Prepared) -> RoutingDecision:
-        body, p = prep.body, prep.ctx.principal
+    async def _decide(
+        self,
+        body: GatewayChatRequest,
+        canonical: ChatRequest,
+        principal: ApiKeyPrincipal,
+        seed: uuid.UUID,
+    ) -> RoutingDecision:
         routing = body.options.routing
         catalog = await self._catalog.get()
-        tenant = await self._policies.get(p.organization_id, p.project_id)
-        decision = await self._router.route(
+        tenant = await self._policies.get(principal.organization_id, principal.project_id)
+        return await self._router.route(
             RoutingRequest(
                 requested_model=body.model,
-                required_capabilities=required_capabilities(body, prep.canonical),
-                est_input_tokens=prep.est_input_tokens,
+                required_capabilities=required_capabilities(body, canonical),
+                est_input_tokens=estimate_input_tokens(canonical),
                 max_output_tokens=body.output_limit,
-                seed=prep.ctx.request_id,
+                seed=seed,
                 client_strategy=routing.strategy if routing else None,
                 client_constraints=RoutingConstraints(
                     max_cost_usd=routing.max_cost_usd, max_latency_ms=routing.max_latency_ms
@@ -246,6 +259,18 @@ class ChatCompletionService:
             catalog=catalog,
             policies=tenant.routing,
             access=tenant.access,
+        )
+
+    async def dry_route(
+        self, body: GatewayChatRequest, principal: ApiKeyPrincipal
+    ) -> RoutingDecision:
+        """The routing decision for ``body`` without calling a provider or recording anything.
+        Raises the same errors as a real request (unknown model, access denied, no candidate)."""
+        return await self._decide(body, body.to_canonical(), principal, uuid.uuid4())
+
+    async def _route(self, prep: _Prepared) -> RoutingDecision:
+        decision = await self._decide(
+            prep.body, prep.canonical, prep.ctx.principal, prep.ctx.request_id
         )
         ROUTING_DECISIONS.labels(
             strategy=decision.strategy, policy_scope=decision.policy.scope
@@ -539,10 +564,11 @@ class ChatCompletionService:
                 )
         try:
             decision = await self._route(prep)
-            await self._admit_limits(prep)
-            cached = await self._cache_lookup(prep)
-            if cached is not None:
-                return await self._complete_from_cache(prep, fp, *cached)
+            if ctx.source == "gateway":
+                await self._admit_limits(prep)
+                cached = await self._cache_lookup(prep)
+                if cached is not None:
+                    return await self._complete_from_cache(prep, fp, *cached)
             await self._open_budget(prep)
             assert prep.budget is not None
             try:

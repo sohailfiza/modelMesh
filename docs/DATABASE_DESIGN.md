@@ -265,34 +265,42 @@ jsonb`, `status CHECK IN ('draft','published','archived')`, `published_at`, `cre
 `updated_by`, `updated_at`.
 - `PK(prompt_id, label)`.
 
-### 3.7 Evaluation
+### 3.7 Evaluation (migration 0005, implemented)
 
-**evaluation_datasets**: `id`, `organization_id`, `project_id FK`, `name`, `description`,
+**evaluation_datasets**: `id`, `organization_id`, `project_id FK CASCADE`, `name`, `description`,
 `task_type`, timestamps.
 - `UNIQUE(project_id, name)`.
 
-**evaluation_dataset_versions**: `id`, `organization_id`, `dataset_id FK`, `version int`,
-`case_count`, `content_hash`, `created_by`, `created_at`.
-- `UNIQUE(dataset_id, version)`.
-- Immutable once created. Edits create a new version, copy-on-write.
+**evaluation_dataset_versions**: `id`, `organization_id`, `dataset_id FK CASCADE`, `version int`,
+`case_count`, `content_hash bytea(32)` (SHA-256 of the canonical JSON of the cases), `notes`,
+`created_by FK users SET NULL`, timestamps.
+- `UNIQUE(dataset_id, version)`; `CHECK(version >= 1 AND case_count >= 0)`.
+- **Immutable**: a `BEFORE UPDATE` trigger (`mm_reject_update()`) rejects every update. Edits
+  create a new version; deleting the dataset cascades.
 
-**evaluation_cases**: `id`, `organization_id`, `dataset_version_id FK`, `external_id`, `input
-jsonb` (messages or variables), `reference jsonb NULL`, `metadata jsonb`, `ordinal int`.
-- `UNIQUE(dataset_version_id, ordinal)`.
+**evaluation_cases**: `id`, `organization_id`, `dataset_version_id FK CASCADE`, `ordinal int`,
+`external_id`, `input jsonb` (`{messages}` or `{prompt}`), `reference jsonb NULL` (any JSON value),
+`metadata jsonb`.
+- `UNIQUE(dataset_version_id, ordinal)`. The same immutability trigger applies.
 
-**evaluation_runs**: `id`, `organization_id`, `project_id`, `dataset_version_id FK`, `name`,
-`status CHECK IN ('queued','running','completed','failed','cancelled')`, `config jsonb` (metrics,
-judge rubric, concurrency, repetitions), `summary jsonb` (aggregates and comparisons, written on
-completion), `limitations jsonb`, `started_at`, `finished_at`, `created_by`, `created_at`.
+**evaluation_runs**: `id`, `organization_id`, `project_id FK CASCADE`, `dataset_version_id FK
+RESTRICT` (a version with runs cannot be deleted on its own), `name`, `status CHECK IN
+('queued','running','completed','failed','cancelled')`, `config jsonb` (metrics, repetitions,
+concurrency, max_cost_usd, judge rubric), `total_pairs`, `summary jsonb` (final report, written
+when the run ends), `limitations jsonb`, `error jsonb`, `cost_usd numeric(18,9)` (target plus
+judge spend), `cancel_requested bool`, `started_at`, `finished_at`, `created_by`, timestamps.
+- Index on `(project_id, created_at)` for listing.
 
-**evaluation_run_targets**: `id`, `run_id FK`, `label`, `model_ref` or `routing_policy_id`,
-`prompt_version_id NULL`, `params jsonb`.
+**evaluation_run_targets**: `id`, `organization_id`, `run_id FK CASCADE`, `label`, `ordinal`,
+`model` (model ref, bare name or policy alias), `prompt_version_id NULL` (FK added with prompts
+in Phase 7), `params jsonb`.
 - `UNIQUE(run_id, label)`.
 
-**evaluation_results**: `id`, `organization_id`, `run_id FK`, `target_id FK`, `case_id FK`,
-`repetition int`, `request_id FK requests NULL`, `output jsonb`, `error jsonb`, `latency_ms`,
-`input_tokens`, `output_tokens`, `cost_usd`, `scores jsonb` (`{metric: {value, passed,
-details}}`), `judge jsonb` (model, prompt version, rubric hash), `created_at`.
+**evaluation_results**: `id`, `organization_id`, `run_id FK CASCADE`, `target_id FK CASCADE`,
+`case_id FK CASCADE`, `repetition int`, `request_id` (no FK: request rows follow their own
+retention), `output jsonb`, `error jsonb`, `latency_ms`, `input_tokens`, `output_tokens`,
+`cost_usd`, `scores jsonb` (`{metric: {value, passed, details}}`), `judge jsonb` (judge model,
+prompt version, rubric hash), timestamps.
 - `UNIQUE(run_id, target_id, case_id, repetition)`. This constraint is what makes resume
   idempotent.
 
@@ -331,11 +339,16 @@ creates): `id`, `organization_id FK CASCADE`, `project_id FK CASCADE`, `namespac
   simply stops matching old rows.
 - Downgrading migration 0004 drops the table but leaves the `vector` extension installed.
 
-**jobs**: `id`, `kind`, `payload jsonb`, `status CHECK IN
-('queued','running','retry','succeeded','failed','cancelled')`, `priority`, `run_after`,
-`attempts`, `max_attempts`, `locked_by`, `locked_until`, `last_error`, `organization_id NULL`,
-timestamps.
-- Partial index on `(status, run_after) WHERE status IN ('queued','retry')`.
+**jobs** (migration 0005, implemented): `id`, `kind`, `payload jsonb`, `status CHECK IN
+('queued','running','retry','succeeded','failed','cancelled')`, `priority` (lower runs first,
+default 100), `run_after`, `attempts`, `max_attempts` (default 5), `locked_by`, `locked_until`,
+`last_error`, `dedupe_key NULL`, `organization_id FK NULL CASCADE`, `finished_at`, timestamps.
+- `ix_jobs_claimable`: partial index on `(priority, run_after) WHERE status IN
+  ('queued','retry')`.
+- `ix_jobs_running_lease`: partial index on `(locked_until) WHERE status = 'running'`, used by
+  the expired-lease sweep.
+- `uq_jobs_dedupe_active`: partial unique index on `dedupe_key WHERE status IN
+  ('queued','retry','running')`. At most one active job per key.
 
 **audit_logs**: `id`, `organization_id NULL`, `actor_type CHECK IN
 ('user','api_key','system')`, `actor_id`, `action` (e.g. `api_key.revoke`), `target_type`,

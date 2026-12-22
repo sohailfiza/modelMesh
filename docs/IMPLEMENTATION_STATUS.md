@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 5)_
+_Last updated: 2026-12-22 (end of Phase 6)_
 
 Legend:
 - ✅ implemented and tested
@@ -18,8 +18,9 @@ Legend:
 | 3: Gateway, routing, reliability | ✅ (details below) |
 | 4: Usage, cost, rate limits, budgets | ✅ (details below) |
 | 5: Caching | ✅ (details below) |
-| 6: Evaluation | next |
-| 7–9 | 📐 |
+| 6: Evaluation engine and job queue | ✅ (details below) |
+| 7: Experiments and prompt management | next |
+| 8–9 | 📐 |
 
 ## Phase 1: Backend foundation
 
@@ -215,7 +216,7 @@ Full description: [COST_ACCOUNTING.md](COST_ACCOUNTING.md).
 | Pricing refresh via Redis pub/sub | Catalog TTL cache (10 s) + local invalidation | Simpler; bounded staleness across replicas |
 | `limit_policies` unique on `(scope_type, scope_id)` | `(organization_id, scope_type, scope_id)` + shape CHECK | Per-end-user default rows of different orgs both have a NULL `scope_id` |
 | Budget reservation made before execution | Made by an executor hook before each candidate | Enables budget-aware fallback to a cheaper candidate |
-| Reaper / reconcile as worker jobs | asyncio loop in the API process + CLI command | The job queue arrives in Phase 6 |
+| Reaper / reconcile as worker jobs | asyncio loop in the API process + CLI command | The job queue arrives in Phase 6 (since Phase 6 they also run as worker jobs; see below) |
 | Recalculation returns a job id | Synchronous with a row cap | No job queue yet |
 
 ### Problems found and fixed during Phase 4
@@ -290,6 +291,64 @@ Design and behavior: [LLD §8](LLD.md#8-caching), [ADR-0009](adr/0009-semantic-c
   writable by the app user and the Hugging Face client writes its state there. `HF_HOME` and
   `XDG_CACHE_HOME` now point at the `embeddings` volume.
 
+## Phase 6: Evaluation engine and job queue
+
+Design and behavior: [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md), [LLD §12–13](LLD.md#12-evaluation-engine),
+[ADR-0008](adr/0008-postgres-job-queue.md).
+
+| Item | Status | Notes |
+|---|---|---|
+| Datasets and versions | ✅ | Migration `0005`. Versions and cases are immutable: a DB trigger rejects updates, and a version identical to the latest is refused (content hash). Up to 10,000 cases per version; JSON body (no JSONL upload yet). |
+| Runs and targets | ✅ | Targets are a model ref, bare name or policy alias plus generation params. Targets and the judge model are dry-routed when the run is created. `prompt_version_id` reserved for Phase 7. |
+| Execution | ✅ | Worker job `evaluation.run`. Missing pairs run with `concurrency` coroutines through `ChatCompletionService` (`source = evaluation`): routing, retries, fallback, budgets and accounting apply; rate limits and cache do not. Resume after a crash relies on the unique pair key. |
+| Stopping | ✅ | Cancellation (queued: immediate; running: within about 2 s), `max_cost_usd` (target plus judge spend), hard budget refusal. Partial results are kept and the report is marked incomplete. |
+| Metrics | ✅ | exact_match, contains, regex_match, json_valid, json_schema, numeric_tolerance, semantic_similarity (local embeddings), llm_judge; plus latency, tokens, cost and failure rate per target. `task-specific` scoring is covered by regex, JSON Schema and judge rubrics; there is no plug-in loading from user code. |
+| LLM-as-a-judge | ✅ | Rubric with 1–5 anchors, JSON verdict, injection-escaped prompt `judge-v1`, rubric hash, judge model, provider and cost stored per result; limitation flags for self-preference, no reference and parse failures. |
+| Statistics and report | ✅ | numpy: bootstrap CIs, Wilson interval, exact McNemar, paired bootstrap; `insufficient_data` under 30 pairs; no multiple-comparison correction (flagged). |
+| Job queue and worker | ✅ | Postgres `SKIP LOCKED`, leases with heartbeat, retries with backoff, `max_attempts`, dedupe of active jobs, graceful shutdown, metrics on port 9101. |
+| Recurring maintenance | ✅ | `budget.reap`, `budget.reconcile`, `cache.purge_expired` as recurring jobs. `retention.purge` ⏳ (Phase 9). |
+| Quality-based routing from eval scores | ⏳ | Eval data now exists; wiring it into routing is not done. |
+
+### Verification (local, 2026-12-22)
+
+- `pytest`: full suite **498 passed** (11 opt-in tests deselected), branch coverage **94 %**.
+  `app/workers/runtime.py` (process startup and signal handling) is at 38 %: it is exercised by
+  the Compose smoke test, not by pytest. New: 25 unit tests (metrics, judge
+  prompt and parsing, statistics, report) and 19 integration tests: 8 for the job queue (claim
+  concurrency, lease expiry, retries and exhaustion, dedupe, lost-lease cancellation, recurring
+  scheduling) and 11 for evaluation (immutability trigger, case validation, end-to-end with judge
+  and repetitions, a 35-case comparison with a verdict, validation errors, crash resume,
+  cancellation, cost cap, budget stop, failing target, tenant isolation and RBAC).
+- `ruff check`, `ruff format --check`, `mypy --strict` (`app` + `tests`): clean.
+- Migration `0005`: upgrade, `alembic check` (no drift), downgrade to `0004` and re-upgrade on a
+  scratch DB.
+- Docker Compose smoke test (new `worker` service): a 40-case dataset run against `mock/echo` and
+  `mock/lorem` with exact match, semantic similarity and the mock judge finished 80 pairs in about
+  1.6 s for $0.0012095 of mock-priced spend. Echo scored 1.0 / 1.0 / 5.0, lorem 0.0 / 0.541 / 1.0.
+  All three comparisons were `a_better` (exact match McNemar p ≈ 1.8e-12; similarity difference
+  0.4585, CI [0.4548, 0.4618]). Limitations reported: model_graded, multiple_comparisons,
+  self_preference_risk. Worker metrics showed the recurring jobs succeeding.
+- These numbers come from mock providers and say nothing about real model quality.
+- **Not verified:** long runs against real providers, throughput with many workers, very large
+  datasets (10,000 cases × several targets).
+
+### Deviations from the Phase 0 design
+
+| Design said | Implemented | Why |
+|---|---|---|
+| A single scheduler elected with an advisory lock | Every worker enqueues recurring jobs; the dedupe index and a "finished within interval" check keep it to one per interval | No held connection or leader failover to get right |
+| Targets may name a `routing_policy_id` | Targets name a model ref or a policy alias in `model` | One field, resolved by the same router as the gateway |
+| Dataset upload as JSONL | JSON array of cases | Simpler and validated by the same schema; JSONL import ⏳ |
+| Reaper and reconcile in the API process | Also worker jobs; the Compose `api` sets `MAINTENANCE_ENABLED=false` | The loop stays for deployments without a worker |
+
+### Problems found and fixed during Phase 6
+
+- **The first worker design cancelled the caller on a lost lease.** The heartbeat cancelled the
+  task running `run_once`, which in tests was the test itself. Each handler now runs in its own
+  task, which is the one cancelled.
+- **Adding the `mock/judge` model broke the mock provider's model-list test.** The expected list
+  was updated.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -302,13 +361,14 @@ Design and behavior: [LLD §8](LLD.md#8-caching), [ADR-0009](adr/0009-semantic-c
 | Tool/function calling | ⏳ | after 3 |
 | `POST /v1/chat/completions`, `GET /v1/models` (5.1) | ✅ | 3 |
 | Model registry + routing policies and strategies (5.3) | ✅ | 3 |
-| Quality-based routing (backed by eval scores) | 📐 | after 6 |
+| Quality-based routing (backed by eval scores) | ⏳ | after 7 |
 | Retry, circuit breaker, fallback, idempotency (5.4) | ✅ | 3 |
 | Pricing registry, cost calculation, recalculation (5.5) | ✅ | 3–4 |
 | Usage records + `GET /v1/usage` + analytics (5.5) | ✅ | 4 |
 | Redis rate limiting and budget reservations (5.6) | ✅ | 4 |
 | Exact + semantic cache (5.7) | ✅ (local embeddings; provider embeddings ⏳) | 5 |
-| Evaluation engine + LLM-as-a-judge (5.8) | 📐 | 6 |
+| Evaluation engine + LLM-as-a-judge (5.8) | ✅ | 6 |
+| Postgres job queue + worker (ADR-0008) | ✅ | 6 |
 | Experiments, prompt management, feedback (5.9, 5.10) | 📐 | 7 |
 | Dashboard (7) | 📐 | 8 |
 | Full OpenTelemetry, metrics, load and failure tests (9, 10) | 📐 | 9 |

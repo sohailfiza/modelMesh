@@ -7,6 +7,10 @@ Base models:
   ``echo``   replies ``"Echo: <last user message>"``
   ``lorem``  replies with lorem-ipsum words (length capped by ``max_tokens``, default 32 words)
   ``json``   replies ``{"echo": "<last user message>"}``
+  ``judge``  replies like an LLM judge (``{"score": n, "rationale": ...}``) for prompts built by
+             ``app.evaluation.judge``: 5 when the ``<answer>`` contains the ``<reference>``
+             (case-insensitive), 1 when it does not, 3 when there is no reference. Deterministic,
+             for tests and demos; it does not judge quality.
 
 Modifiers:
   ``latency-<N>ms``    delay before the response / first token
@@ -47,7 +51,7 @@ from app.providers.schemas import (
     Usage,
 )
 
-BASE_MODELS = ("echo", "lorem", "json")
+BASE_MODELS = ("echo", "lorem", "json", "judge")
 _LOREM = [
     "lorem",
     "ipsum",
@@ -182,6 +186,8 @@ class MockProvider(BaseLLMProvider):
             text = f"Echo: {last_user}"
         elif behavior.base == "json":
             text = json.dumps({"echo": last_user})
+        elif behavior.base == "judge":
+            text = _mock_verdict(last_user)
         else:
             n = req.max_tokens or DEFAULT_LOREM_WORDS
             text = " ".join(_LOREM[i % len(_LOREM)] for i in range(n))
@@ -249,3 +255,19 @@ class MockProvider(BaseLLMProvider):
         if usage is not None:
             yield StreamUsage(usage)
         yield StreamFinish(finish, response_id, req.model)
+
+
+_TAG = re.compile(r"<(reference|answer)>\n?(.*?)\n?</\1>", re.DOTALL)
+
+
+def _mock_verdict(prompt: str) -> str:
+    parts = {m.group(1): m.group(2) for m in _TAG.finditer(prompt)}
+    answer = " ".join(parts.get("answer", "").casefold().split())
+    reference = parts.get("reference")
+    if reference is None:
+        score, why = 3, "no reference to compare against"
+    elif " ".join(reference.casefold().split()) in answer:
+        score, why = 5, "the answer contains the reference"
+    else:
+        score, why = 1, "the answer does not contain the reference"
+    return json.dumps({"score": score, "rationale": f"mock judge: {why}"})

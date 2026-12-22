@@ -5,6 +5,7 @@ from app.api.admin import (
     auth,
     cache,
     catalog,
+    evaluation,
     limits,
     organizations,
     policies,
@@ -23,3 +24,4 @@ router.include_router(limits.router)
 router.include_router(limits.platform_router)
 router.include_router(analytics.router)
 router.include_router(cache.router)
+router.include_router(evaluation.router)

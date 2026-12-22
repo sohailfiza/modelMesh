@@ -191,13 +191,14 @@ class ApiKeyAuthenticator:
             if cached.expires_at is not None and cached.expires_at <= utcnow().timestamp():
                 AUTH_FAILURES.labels("api_key", "expired").inc()
                 raise AuthenticationError("API key expired.", code="api_key_expired")
+            key_id = uuid.UUID(cached.api_key_id)
             principal = ApiKeyPrincipal(
-                api_key_id=uuid.UUID(cached.api_key_id),
+                api_key_id=key_id,
                 organization_id=uuid.UUID(cached.organization_id),
                 project_id=uuid.UUID(cached.project_id),
                 scopes=frozenset(cached.scopes),
             )
-            await self._touch_last_used(principal.api_key_id)
+            await self._touch_last_used(key_id)
             return principal
 
         row = (

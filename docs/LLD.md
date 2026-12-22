@@ -713,94 +713,120 @@ Otherwise the result is `insufficient_data` or `no_significant_difference`. Resu
 
 ## 12. Evaluation engine
 
+**Implemented (Phase 6).** Full description, including the metric table, statistics and
+limitations: [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md). Code: `app/evaluation/`
+(`datasets.py`, `runs.py`, `executor.py`, `metrics.py`, `judge.py`, `stats.py`, `report.py`).
+
 ### 12.1 Pipeline
 
 ```mermaid
 flowchart LR
     DS["Dataset version<br/>(immutable)"] --> TC["Test cases"]
-    TC --> PLAN["Run plan<br/>cases x targets"]
-    PLAN --> EXEC["Executor pool<br/>(asyncio.Semaphore = concurrency)"]
-    EXEC --> RES["Raw results<br/>output, usage, latency, error"]
+    TC --> PLAN["Missing pairs<br/>case x target x repetition"]
+    PLAN --> EXEC["N concurrent workers<br/>(run.concurrency)"]
+    EXEC --> RES["Result per pair<br/>output, usage, latency, error"]
     RES --> SCORE["Scorers<br/>metric registry"]
     SCORE --> AGG["Aggregation<br/>mean, CI, pass rate, p50/p95, cost"]
     AGG --> CMP["Comparison report<br/>paired tests between targets"]
 ```
 
-- A **target** is `{model or routing_policy, prompt_version_id?, params}`.
-- A run is enqueued as a job. The worker claims it and processes `(case, target)` pairs with bounded
-  concurrency. Results are upserted per pair, so a crashed run **resumes**: only pairs without a
-  result are executed.
-- Execution goes through `CompletionService` (routing + reliability + providers), not HTTP. Usage
-  is recorded with `source='evaluation'` and counts toward the project budget.
+- A **target** is `{label, model (ref, bare name or policy alias), params}`.
+  `prompt_version_id` is reserved for Phase 7.
+- A run is created and enqueued in one transaction. The worker processes the missing
+  `(case, target, repetition)` pairs with `run.concurrency` coroutines. Results are inserted with
+  `ON CONFLICT DO NOTHING` on the unique pair key, so a crashed run **resumes**.
+- Execution calls `ChatCompletionService.complete` (routing, reliability, providers, budgets,
+  accounting) in-process with `GatewayContext.source = "evaluation"`. Requests and usage records
+  carry `source = 'evaluation'` and count toward cost analytics and project budgets. Evaluation
+  calls skip rate limits and the response cache.
+- The run stops early, keeping its results, on cancellation (polled every 2 s), at
+  `max_cost_usd` (target plus judge spend), or when a hard budget refuses a call.
 
 ### 12.2 Metrics
 
 ```python
-class Metric(Protocol):
+class Metric(ABC):
     name: ClassVar[str]
     kind: ClassVar[Literal["binary", "continuous"]]
-    async def score(self, case: EvalCase, output: TargetOutput, cfg: dict) -> MetricScore: ...
-        # MetricScore(value: float, passed: bool | None, details: dict)
+    requires_reference: ClassVar[bool]
+    model_graded: ClassVar[bool]
+    class Config(BaseModel): ...          # validated when the run is created
+    async def score(self, data: ScoringInput, cfg, services: MetricServices) -> MetricScore
+        # MetricScore(value: float | None, passed: bool | None, details: dict)
 ```
 
-The built-in metrics are:
+The built-in metrics are `exact_match`, `contains`, `regex_match`, `json_valid`, `json_schema`
+(jsonschema, draft 2020-12), `numeric_tolerance`, `semantic_similarity` (local embedding
+cosine against the reference) and `llm_judge`. A `None` value means "not scorable"; such values
+are counted and excluded from aggregates.
 
-- `exact_match` (normalization options)
-- `contains`
-- `regex_match`
-- `json_valid`
-- `json_schema` (jsonschema)
-- `numeric_tolerance`
-- `semantic_similarity` (embedding cosine against the reference)
-- `llm_judge`
-
-Run-level aggregates are latency p50 and p95, tokens, cost, and failure rate.
+Run-level aggregates are latency p50 and p95, tokens, target and judge cost, cost per success,
+and failure rate.
 
 ### 12.3 LLM-as-a-judge
 
-- The rubric is stored with the run config: criteria, a 1–5 scale with anchors, and whether a
-  reference answer is required. The judge must return JSON `{score, rationale}`, which is validated.
-- Each result stores `judge_model`, `judge_prompt_version` and the `rubric_hash`.
+- The rubric (criteria, 1–5 anchors, pass score) is stored in the run config. The judge must
+  return JSON `{score, rationale}`, which is validated. Content in the prompt is tag-delimited
+  and angle-bracket-escaped against injection.
+- Each result stores `judge_model`, `judge_provider`, `prompt_version` (`judge-v1`) and
+  `rubric_hash`.
 - Limitation flags are recorded per run:
-  - `self_preference_risk`, when the judge's provider family equals the target's
-  - `no_reference`
-  - `parse_failures`
-- Reports label judge scores as *model-graded* and show them separately from deterministic metrics.
+  - `self_preference_risk`, when the judge's provider equals a target's
+  - `judge_without_reference`
+  - `judge_parse_failures`
+- Reports label judge scores as *model-graded* and show them separately from deterministic
+  metrics.
 
-### 12.4 Statistics (numpy only)
+### 12.4 Statistics (numpy)
 
-- Per target and metric: n, mean, std, and a 95 % bootstrap CI (2,000 resamples, fixed seed for
-  reproducibility).
-- Pairwise comparison, which pairs on the same case:
+- Per target and metric: n, mean, std, and a 95 % percentile-bootstrap CI (2,000 resamples,
+  fixed seed for reproducibility). Pass rates also get a Wilson interval.
+- Pairwise comparison, pairing on the same case and repetition:
   - binary metrics: an exact McNemar test (binomial on discordant pairs)
   - continuous metrics: a paired bootstrap CI of the mean difference
-- Comparisons with fewer than 30 paired cases are labeled *low sample*.
+- Comparisons with fewer than 30 paired results get the verdict `insufficient_data`, whatever
+  the p-value. No multiple-comparison correction is applied; the report says so.
 
 ## 13. Workers and job queue
 
-The `jobs` table holds `id, kind, payload jsonb, status, run_after, attempts, max_attempts,
-locked_by, locked_until, last_error`. Workers poll with:
+**Implemented (Phase 6).** Code: `app/workers/queue.py`, `worker.py`, `runtime.py`. Run with
+`python -m app.cli worker` (the Compose `worker` service).
+
+The `jobs` table holds `id, kind, payload jsonb, status, priority, run_after, attempts,
+max_attempts, locked_by, locked_until, last_error, dedupe_key, organization_id, finished_at`.
+Workers claim with:
 
 ```sql
-UPDATE jobs SET status='running', locked_by=:w, locked_until=now()+:lease
+UPDATE jobs SET status='running', locked_by=:w, locked_until=now()+:lease, attempts=attempts+1
 WHERE id = (SELECT id FROM jobs WHERE status IN ('queued','retry') AND run_after <= now()
-            ORDER BY run_after FOR UPDATE SKIP LOCKED LIMIT 1)
+              AND kind = ANY(:handled_kinds)
+            ORDER BY priority, run_after FOR UPDATE SKIP LOCKED LIMIT 1)
 RETURNING *;
 ```
 
-Long jobs heartbeat by extending `locked_until`. Expired locks are re-queued. Failures back off
-exponentially until `max_attempts`, then become `failed`.
+- Each job's handler runs in its own task, with a heartbeat every lease/3 that extends
+  `locked_until`.
+- If a heartbeat finds the job owned by someone else (lease lost or cancelled), the handler is
+  cancelled. Every state change is conditional on `locked_by = :w`, so a worker that lost its
+  lease cannot overwrite the new owner's state.
+- Expired leases are returned to `retry`, or to `failed` once out of attempts.
+- Handler failures back off exponentially (5 s × 2^(attempt-1), capped at 10 min) until
+  `max_attempts`. `PermanentJobError` fails at once.
+- On shutdown, running jobs get 20 s to finish. Unfinished ones are cancelled and their leases
+  lapse, so another worker resumes them.
+- `dedupe_key` has a partial unique index over active jobs: there is at most one queued, retrying
+  or running job per key (one per evaluation run, one per recurring kind).
 
-Recurring jobs are scheduled by an internal scheduler loop in the worker, which uses an advisory
-lock so only one worker schedules:
+Recurring jobs are enqueued by every worker's housekeeping tick (every 5 s), with no leader.
+`INSERT ... SELECT ... WHERE NOT EXISTS (active job, or one finished within the interval)`, plus
+the dedupe index, ensures at most one runs per interval:
 
 | Job | Interval |
 |---|---|
-| `budget.reap_reservations` | 30 s |
-| `budget.reconcile` | 5 min |
-| `cache.purge_expired` | 10 min |
-| `retention.purge` | daily |
-| `usage.replay_dlq` | 1 min |
+| `budget.reap` | 30 s (`BUDGET_REAPER_INTERVAL_S`) |
+| `budget.reconcile` | 5 min (`BUDGET_RECONCILE_INTERVAL_S`) |
+| `cache.purge_expired` | 10 min (`CACHE_PURGE_INTERVAL_S`) |
+| `retention.purge` | planned (Phase 9) |
 
 ## 14. Security details
 
