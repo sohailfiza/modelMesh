@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.deps import ApiKeyDep, require_scope
 from app.audit.service import SYSTEM_ACTOR
+from app.catalog.sync import sync_catalog
 from app.core.redis import RedisClient
 from app.core.settings import Settings
 from app.database.base import Base
@@ -155,6 +156,16 @@ async def _clean_state(request: pytest.FixtureRequest) -> AsyncIterator[None]:
     keys = [k async for k in redis.client.scan_iter(match=f"{_RUN_PREFIX}*", count=500)]
     if keys:
         await redis.client.delete(*keys)
+    app.state.gateway.invalidate_caches()
+    app.state.gateway.breaker.clear_local()
+
+
+@pytest.fixture
+async def catalog(app: FastAPI) -> None:
+    """Seed the default provider/model catalog (tables are truncated after every test)."""
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    app.state.gateway.invalidate_caches()
 
 
 # --- Domain helpers --------------------------------------------------------------------------

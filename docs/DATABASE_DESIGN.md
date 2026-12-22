@@ -1,8 +1,12 @@
 # ModelMesh — Database Design
 
-> Status: **Phase 1 implemented: §3.1 tenancy tables and `audit_logs`** (migration `0001`). The
-> other tables are still proposals and arrive with their phases. This document is updated with
-> every migration that changes it.
+> Status:
+> - **Implemented:** §3.1 tenancy tables and `audit_logs` (migration `0001`); §3.2 `providers`,
+>   `models` and `model_pricing`, §3.3 `access_policies` and `routing_policies`, and §3.5
+>   `requests` and `request_attempts` (migration `0002`).
+> - **Proposals:** every other table. Each arrives with its phase.
+>
+> This document is updated with every migration that changes it.
 
 ## 1. Conventions
 
@@ -126,8 +130,12 @@ bytea`, `key_hash_version smallint`, `scopes text[]`, `expires_at`, `last_used_a
 - `UNIQUE(model_id, version)`.
 - A partial unique index on `(model_id) WHERE effective_to IS NULL` guarantees exactly one active
   price.
-- An exclusion constraint on `(model_id, tstzrange(effective_from, effective_to))` prevents
-  overlapping price windows.
+- *Implemented differently:* no exclusion constraint, because that would need the `btree_gist`
+  extension. Overlap is prevented in the application: a price change locks the model row
+  (`SELECT … FOR UPDATE`), closes the open version at the new `effective_from`, and refuses
+  backdated or non-increasing start times. A CHECK enforces `effective_to > effective_from`.
+- The gateway uses the version *in force now* (`effective_from <= now < effective_to`), so a
+  scheduled future price does not apply early.
 
 **provider_credentials** *(planned: BYOK)*: `id`, `organization_id FK NULL` (NULL = platform),
 `provider_id FK`, `ciphertext bytea`, `nonce`, `key_version`, `created_at`, `revoked_at`.
@@ -142,8 +150,13 @@ text[]`, `allow_cross_provider_fallback bool`, `max_cost_per_request_usd NUMERIC
 **routing_policies**: `id`, `organization_id FK NULL` (NULL = platform default), `project_id FK
 NULL`, `name` (alias, e.g. `fast`, `cheap`, `default`), `strategy`, `candidates jsonb` (`[{model:
 "openai/gpt-4o-mini", priority, weight, timeout_s}]`), `constraints jsonb`, `fallback jsonb`
-(`enabled`, `max_candidates`, `on_kinds`), `retry jsonb`, `allow_client_override bool`, `version
-int`, `enabled bool`, timestamps.
+(`enabled`, `max_candidates`), `retry jsonb`, `allow_client_override bool`, `version
+int`, `enabled bool`, `description`, timestamps.
+- CHECKs: `strategy` is one of the 7 implemented strategies; a `project_id` requires an
+  `organization_id`.
+- *Implemented differently:* `on_kinds` is not stored. Fallback eligibility per error kind is a
+  fixed policy table in code (`providers/errors.py`), so tenants cannot enable fallback on
+  client errors.
 - `UNIQUE(organization_id, project_id, name) NULLS NOT DISTINCT`.
 
 **limit_policies**: `id`, `organization_id FK NULL` (NULL = global), `scope_type CHECK IN
@@ -183,7 +196,7 @@ uuid[]`, `estimated_cost`, `actual_cost NULL`, `status CHECK IN
 | Flags | `stream bool`, `cache_result CHECK IN ('miss','exact','semantic','bypass')`, `cache_similarity` |
 | Attempts | `attempt_count`, `fallback_used bool` |
 | Timing | `latency_ms`, `ttft_ms` (stream), `gateway_overhead_ms` |
-| Tokens | `input_tokens`, `output_tokens`, `cached_input_tokens` |
+| Tokens | `input_tokens`, `output_tokens`, `cached_input_tokens`, `usage_source` (`provider` \| `estimated`) |
 | Cost | `cost_usd` (denormalized from usage for fast analytics) |
 | Links | `prompt_version_id FK NULL`, `experiment_id NULL`, `experiment_variant NULL` |
 | Routing | `routing_decision jsonb` (explanation, rejected candidates) |
@@ -196,6 +209,10 @@ Indexes:
 - `(organization_id, status, created_at)`
 - `(client_request_id)` where not null
 - BRIN on `created_at`
+
+Requests rejected before any provider call (validation passed, but routing or idempotency
+failed) are logged too, with `status='error'` and the error code. Prompt and response text is
+never stored in `requests`.
 
 **request_attempts**: `id`, `request_id FK`, `organization_id`, `attempt_no`, `provider`,
 `model_id`, `outcome CHECK IN ('success','error','skipped_circuit_open','skipped_budget')`,

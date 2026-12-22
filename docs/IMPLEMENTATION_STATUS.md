@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 2)_
+_Last updated: 2026-12-22 (end of Phase 3)_
 
 Legend:
 - ✅ implemented and tested
@@ -15,8 +15,9 @@ Legend:
 | 0: Architecture and design docs | ✅ approved 2026-12-22 |
 | 1: Backend foundation | ✅ (details below) |
 | 2: Provider infrastructure | ✅ (details below) |
-| 3: Gateway, routing, reliability | next |
-| 4–9 | 📐 |
+| 3: Gateway, routing, reliability | ✅ (details below) |
+| 4: Usage, cost, rate limits, budgets | next |
+| 5–9 | 📐 |
 
 ## Phase 1: Backend foundation
 
@@ -107,6 +108,64 @@ These figures are from local runs, not CI.
 - The Phase 0 cost formula (LLD §6.1) would have billed Anthropic cache-write tokens twice. It
   was corrected before any billing code exists.
 
+## Phase 3: Gateway, routing and reliability
+
+| Item | Status | Notes |
+|---|---|---|
+| `POST /v1/chat/completions` (JSON + SSE) | ✅ | OpenAI-compatible body plus the `modelmesh` extension. Unknown parameters are rejected. Request IDs, `X-ModelMesh-*` headers, error envelope. |
+| `GET /v1/models` | ✅ | Filtered by provider configuration and access policy; includes aliases |
+| Model registry (providers, models, versioned pricing) | ✅ | Migration `0002`. Admin CRUD. `sync-catalog` seeds the mock models (synthetic prices). **Real vendor models are not seeded yet**: they come with verified pricing in Phase 4 and can be added through the admin API today. |
+| Access policies (org + project) | ✅ | Allow and deny lists for providers and models, cross-provider fallback switch, per-request cost cap. Both levels must permit a model. |
+| Routing policies (project > org > platform) | ✅ | Aliases, `auto`/`default`, constraints, fallback and retry tuning, client override flag |
+| Routing strategies | ✅ | explicit, priority, capability, lowest_cost, lowest_latency, availability, weighted (deterministic). Quality-based routing ⏳ (needs Phase 6 evaluation data). |
+| Routing explanations + simulate | ✅ | `X-ModelMesh-Route`, debug decision (needs the `debug` scope), stored decision, `POST /orgs/{id}/routing/simulate` |
+| Rolling model stats | ✅ | Redis latency samples and per-minute ok/err; degrades to "unknown" without Redis |
+| Retry engine | ✅ | Full-jitter backoff, Retry-After, per-candidate and total caps, deadline-aware |
+| Circuit breaker | ✅ | Redis Lua (shared across replicas) with an in-process fallback; half-open probe limit; doubling recovery |
+| Fallback | ✅ | Error-kind eligibility, larger-context-only for context errors, cross-provider restriction, recorded per attempt |
+| Streaming failover | ✅ | Retry and fallback before the first event; error event after it; heartbeat; deadline; disconnect → `cancelled` |
+| Idempotency | ✅ | Replay, 409 in progress, 422 key reuse, release on failure, 503 when Redis is down |
+| Request log (`requests`, `request_attempts`) | ✅ | Every request, including routing errors. Tokens, estimated cost, timings, gateway overhead. No prompt or response text. |
+| Cost per request | 🟡 | Computed from the price in force and stored on `requests.cost_usd`. Usage records, aggregation, recalculation and budgets are Phase 4. |
+| Budget-aware fallback | ⏳ | Phase 4 |
+
+### Verification (local, 2026-12-22)
+
+- `pytest`: full suite **355 passed** (3 live tests deselected). Tests added afterwards, each run
+  green: real-socket streaming 1, stats 4, CLI sync 1, latency strategy 1. Branch coverage of
+  the full run was **94 %**.
+- `ruff check`, `ruff format --check`, and `mypy --strict` (`app` + `tests`): clean.
+- Migration `0002`: upgrade, `alembic check` (no drift) and downgrade verified on a scratch DB.
+- Docker Compose smoke test: `migrate` ran `0002` plus the catalog sync. Through the running stack
+  a non-streaming call, a streaming call, `/v1/models` and `/metrics` all behaved as expected.
+- **Streaming over a real TCP socket** (httpx/httpcore, with the heartbeat reading from several
+  asyncio tasks) is verified by `test_stream_real_socket.py`.
+- **Not verified:** the real OpenAI, Anthropic and Gemini APIs (no keys configured), and
+  multi-replica behavior beyond the multi-instance breaker tests against one Redis.
+
+### Deviations from the Phase 0 design
+
+| Design said | Implemented | Why |
+|---|---|---|
+| Exclusion constraint on price windows | Row lock plus partial unique index plus app checks | Avoids the `btree_gist` extension |
+| `routing_policies.fallback.on_kinds` | Fallback eligibility fixed in code | Tenants must not enable fallback on client errors |
+| `simulate` per policy id | `POST /orgs/{id}/routing/simulate` with a full sample request | Simulates resolution of any model, alias or `auto` |
+| Pipeline of step objects | One service with small step methods | Fewer moving parts at this size; collaborators are unit-tested |
+| `max_latency` rejects with too few samples (`unverifiable`) | Kept and marked `latency_unverified` | Otherwise new models could never satisfy a latency constraint |
+
+### Bugs found and fixed during Phase 3
+
+- **Redis-outage crash.** New Redis error paths called `mm_dependency_errors_total` without its
+  `operation` label. That raised `ValueError` inside the error handler, so a Redis outage would
+  have failed gateway requests. The Redis-down integration test caught it.
+- **Expired `updated_at`.** `updated_at` was read after commit without a refresh, which caused
+  `MissingGreenlet` on model and provider updates.
+- **Scheduled prices applied early.** A future `effective_from` would have been used immediately,
+  because the catalog loaded the open row. It now loads the price in force.
+- **Wrong error for oversized `max_tokens`.** A huge `max_tokens` was reported as
+  `context_length_exceeded`. The output-limit check now runs first, giving
+  `max_tokens_too_large`.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -115,13 +174,13 @@ These figures are from local runs, not CI.
 | Provider interface + canonical schemas (5.2) | ✅ | 2 |
 | OpenAI / Anthropic / Gemini adapters (5.2) | ✅ (mock-tested; live untested) | 2 |
 | Mock provider with fault injection | ✅ | 2 |
-| Streaming (SSE) | 🟡 provider level done; client SSE in 3 | 2–3 |
+| Streaming (SSE) | ✅ | 2–3 |
 | Tool/function calling | ⏳ | after 3 |
-| `POST /v1/chat/completions`, `GET /v1/models` (5.1) | 📐 | 3 |
-| Model registry + routing policies and strategies (5.3) | 📐 | 3 |
+| `POST /v1/chat/completions`, `GET /v1/models` (5.1) | ✅ | 3 |
+| Model registry + routing policies and strategies (5.3) | ✅ | 3 |
 | Quality-based routing (backed by eval scores) | 📐 | after 6 |
-| Retry, circuit breaker, fallback, idempotency (5.4) | 📐 | 3 |
-| Pricing registry, cost calculation, recalculation (5.5) | 📐 | 4 |
+| Retry, circuit breaker, fallback, idempotency (5.4) | ✅ | 3 |
+| Pricing registry, cost calculation, recalculation (5.5) | 🟡 registry + per-request cost done; recalculation in 4 | 3–4 |
 | Usage records + `GET /v1/usage` (5.5) | 📐 | 4 |
 | Redis rate limiting and budget reservations (5.6) | 📐 | 4 |
 | Exact + semantic cache (5.7) | 📐 | 5 |

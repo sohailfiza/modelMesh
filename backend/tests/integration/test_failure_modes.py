@@ -61,3 +61,47 @@ async def test_revocation_still_applies_without_redis(
         "/__test/whoami", headers={"Authorization": f"Bearer {key['key']}"}
     )
     assert resp.status_code == 401
+
+
+async def test_gateway_serves_requests_without_redis(
+    app: FastAPI, client: httpx.AsyncClient, redis_down_client: httpx.AsyncClient
+) -> None:
+    from app.catalog.sync import sync_catalog
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    tenant = await create_tenant(app, client, "acme")
+    key = await create_api_key(client, tenant)
+    resp = await redis_down_client.post(
+        "/v1/chat/completions",
+        json={"model": "mock/echo", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": f"Bearer {key['key']}"},
+    )
+    assert resp.status_code == 200, resp.text
+    # Idempotency cannot be guaranteed without Redis, so it is refused rather than ignored.
+    resp = await redis_down_client.post(
+        "/v1/chat/completions",
+        json={"model": "mock/echo", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": f"Bearer {key['key']}", "Idempotency-Key": "k"},
+    )
+    assert (resp.status_code, resp.json()["error"]["code"]) == (503, "idempotency_unavailable")
+
+
+async def test_request_deadline(app: FastAPI, client: httpx.AsyncClient) -> None:
+    from app.catalog.sync import sync_catalog
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    tenant = await create_tenant(app, client, "acme")
+    key = await create_api_key(client, tenant)
+    short = create_app(make_settings(request_deadline_s=0.15))
+    async with LifespanManager(short):
+        transport = httpx.ASGITransport(app=short)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            resp = await c.post(
+                "/v1/chat/completions",
+                json={"model": "mock/slow", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": f"Bearer {key['key']}"},
+            )
+    assert resp.status_code == 504
+    assert resp.json()["error"]["code"] in {"deadline_exceeded", "provider_timeout"}

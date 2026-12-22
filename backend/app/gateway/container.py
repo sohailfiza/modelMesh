@@ -1,0 +1,59 @@
+"""Builds the gateway object graph once per process (dependency injection by construction)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from app.catalog.snapshot import CatalogCache
+from app.core.redis import RedisClient
+from app.core.settings import Settings
+from app.database.session import Database
+from app.gateway.idempotency import IdempotencyStore
+from app.gateway.request_log import RequestLogWriter
+from app.gateway.service import ChatCompletionService
+from app.providers.registry import ProviderRegistry
+from app.reliability.breaker import BreakerConfig, CircuitBreaker
+from app.reliability.executor import ReliableExecutor
+from app.routing.policies import PolicyStore
+from app.routing.router import Router
+from app.routing.stats import ModelStatsStore
+
+
+@dataclass
+class Gateway:
+    catalog: CatalogCache
+    policies: PolicyStore
+    stats: ModelStatsStore
+    breaker: CircuitBreaker
+    router: Router
+    executor: ReliableExecutor
+    chat: ChatCompletionService
+    providers: ProviderRegistry
+
+    def invalidate_caches(self) -> None:
+        self.catalog.invalidate()
+        self.policies.invalidate()
+        self.stats.clear_cache()
+
+
+def build_gateway(
+    settings: Settings, db: Database, redis: RedisClient, providers: ProviderRegistry
+) -> Gateway:
+    catalog = CatalogCache(db.sessionmaker, settings.catalog_cache_ttl_s)
+    policies = PolicyStore(db.sessionmaker, settings.policy_cache_ttl_s)
+    stats = ModelStatsStore(redis)
+    breaker = CircuitBreaker(BreakerConfig.from_settings(settings), redis)
+    router = Router(stats=stats, breaker=breaker, provider_configured=providers.has)
+    executor = ReliableExecutor(registry=providers, breaker=breaker, stats=stats, settings=settings)
+    chat = ChatCompletionService(
+        settings=settings,
+        catalog=catalog,
+        policies=policies,
+        router=router,
+        executor=executor,
+        request_log=RequestLogWriter(db.sessionmaker),
+        idempotency=IdempotencyStore(
+            redis, lock_ttl_s=settings.idempotency_lock_ttl_s, ttl_s=settings.idempotency_ttl_s
+        ),
+    )
+    return Gateway(catalog, policies, stats, breaker, router, executor, chat, providers)

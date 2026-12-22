@@ -80,6 +80,27 @@ class Settings(BaseSettings):
     provider_max_connections: int = Field(default=100, ge=1)
     provider_max_keepalive_connections: int = Field(default=20, ge=0)
 
+    # --- Gateway, routing and reliability (LLD §4-5) ---
+    catalog_cache_ttl_s: float = Field(default=10.0, ge=0)
+    policy_cache_ttl_s: float = Field(default=5.0, ge=0)
+    request_deadline_s: float = Field(default=120.0, gt=0)
+    stream_deadline_s: float = Field(default=300.0, gt=0)
+    stream_heartbeat_s: float = Field(default=15.0, gt=0)
+    retry_max_attempts_per_candidate: int = Field(default=2, ge=1, le=5)
+    retry_max_total_attempts: int = Field(default=4, ge=1, le=10)
+    retry_base_delay_s: float = Field(default=0.25, ge=0)
+    retry_max_delay_s: float = Field(default=4.0, ge=0)
+    retry_max_retry_after_s: float = Field(default=10.0, ge=0)
+    breaker_window_s: int = Field(default=60, ge=10)
+    breaker_min_calls: int = Field(default=10, ge=1)
+    breaker_failure_rate: float = Field(default=0.5, gt=0, le=1)
+    breaker_recovery_s: float = Field(default=30.0, gt=0)
+    breaker_max_recovery_s: float = Field(default=300.0, gt=0)
+    breaker_half_open_max_probes: int = Field(default=3, ge=1)
+    breaker_half_open_successes: int = Field(default=2, ge=1)
+    idempotency_ttl_s: int = Field(default=86_400, ge=60)
+    idempotency_lock_ttl_s: int = Field(default=600, ge=10)
+
     # --- Observability --------------------------------------------------------------------
     log_level: str = "INFO"
     log_json: bool = True

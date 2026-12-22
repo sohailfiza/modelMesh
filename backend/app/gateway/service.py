@@ -1,0 +1,532 @@
+"""Chat completion orchestration (LLD §9).
+
+validate -> idempotency -> route -> execute (retry / breaker / fallback) -> usage & cost
+-> request log -> respond. Budget admission (Phase 4), caching (Phase 5) and prompt rendering /
+experiments (Phase 7) slot in between these steps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import suppress
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+import anyio
+
+from app.billing.pricing import compute_cost
+from app.billing.tokens import estimate_input_tokens, estimate_text_tokens
+from app.catalog.snapshot import CatalogCache, ModelEntry
+from app.core.errors import (
+    AppError,
+    GatewayTimeoutError,
+    InvalidRequestError,
+    PermissionDeniedError,
+)
+from app.core.settings import Settings
+from app.gateway.errors import execution_error
+from app.gateway.idempotency import IdempotencyStore, StoredResponse, fingerprint
+from app.gateway.request_log import RequestLogEntry, RequestLogWriter
+from app.gateway.responses import (
+    SSE_DONE,
+    SSE_PING,
+    chunk_body,
+    completion_body,
+    finish_reason,
+    sse,
+    usage_body,
+)
+from app.gateway.schemas import GatewayChatRequest
+from app.observability.logging import get_logger
+from app.observability.metrics import (
+    GATEWAY_OVERHEAD,
+    GATEWAY_REQUESTS,
+    ROUTING_DECISIONS,
+    ROUTING_REJECTIONS,
+    TOKENS,
+)
+from app.providers.errors import ProviderError
+from app.providers.schemas import (
+    Capability,
+    ChatRequest,
+    StreamAccumulator,
+    StreamDelta,
+    Usage,
+)
+from app.reliability.executor import (
+    AttemptRecord,
+    ExecutionFailedError,
+    ReliableExecutor,
+    StreamStart,
+)
+from app.reliability.retry import RetryPolicy
+from app.routing.policies import PolicyStore
+from app.routing.router import Router
+from app.routing.types import Candidate, RoutingConstraints, RoutingDecision, RoutingRequest
+from app.tenants.principals import ApiKeyPrincipal
+from app.tenants.rbac import ApiKeyScope
+
+log = get_logger("modelmesh.gateway")
+ENDPOINT = "chat.completions"
+ROUTE_HEADER_MAX = 256
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayContext:
+    principal: ApiKeyPrincipal
+    request_id: uuid.UUID
+    client_request_id: str | None = None
+    idempotency_key: str | None = None
+
+
+@dataclass(slots=True)
+class GatewayResponse:
+    body: dict[str, Any]
+    headers: dict[str, str]
+    status_code: int = 200
+
+
+@dataclass(slots=True)
+class GatewayStream:
+    events: AsyncIterator[bytes]
+    headers: dict[str, str]
+
+
+@dataclass(slots=True)
+class _Prepared:
+    body: GatewayChatRequest
+    ctx: GatewayContext
+    canonical: ChatRequest
+    est_input_tokens: int
+    started: float
+    entry: RequestLogEntry
+    verbose_route: bool
+    decision: RoutingDecision | None = None
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
+
+
+def required_capabilities(body: GatewayChatRequest, canonical: ChatRequest) -> frozenset[str]:
+    caps = {Capability.CHAT.value}
+    if body.stream:
+        caps.add(Capability.STREAMING.value)
+    if canonical.response_format is not None:
+        if canonical.response_format.type == "json_object":
+            caps.add(Capability.JSON_MODE.value)
+        elif canonical.response_format.type == "json_schema":
+            caps.add(Capability.JSON_SCHEMA.value)
+    if any(m.has_images() for m in canonical.messages):
+        caps.add(Capability.VISION.value)
+    return frozenset(caps)
+
+
+def settle_usage(reported: Usage | None, canonical: ChatRequest, content: str) -> Usage:
+    if reported is not None:
+        return reported
+    return Usage(
+        input_tokens=estimate_input_tokens(canonical),
+        output_tokens=estimate_text_tokens(content),
+        source="estimated",
+    )
+
+
+def cost_of(model: ModelEntry, usage: Usage) -> Decimal | None:
+    if model.price is None:
+        return None
+    return compute_cost(
+        model.price,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cached_input_tokens=usage.cached_input_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+    )
+
+
+def _route_header(decision: RoutingDecision) -> str:
+    value = f"{decision.strategy}; {decision.explanation}".encode("ascii", "replace").decode()
+    return value if len(value) <= ROUTE_HEADER_MAX else value[: ROUTE_HEADER_MAX - 1] + "~"
+
+
+def _provider_time_s(attempts: list[AttemptRecord]) -> float:
+    return sum(((a.latency_ms or 0) + (a.retry_delay_ms or 0)) for a in attempts) / 1000
+
+
+class ChatCompletionService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        catalog: CatalogCache,
+        policies: PolicyStore,
+        router: Router,
+        executor: ReliableExecutor,
+        request_log: RequestLogWriter,
+        idempotency: IdempotencyStore,
+    ) -> None:
+        self._settings = settings
+        self._catalog = catalog
+        self._policies = policies
+        self._router = router
+        self._executor = executor
+        self._request_log = request_log
+        self._idempotency = idempotency
+
+    # --- shared preparation ---------------------------------------------------------------
+
+    def _begin(self, body: GatewayChatRequest, ctx: GatewayContext) -> _Prepared:
+        p = ctx.principal
+        options = body.options
+        if options.debug and not p.has_scope(ApiKeyScope.DEBUG):
+            raise PermissionDeniedError(
+                "modelmesh.debug requires an API key with the 'debug' scope.",
+                code="scope_missing",
+            )
+        canonical = body.to_canonical()
+        return _Prepared(
+            body=body,
+            ctx=ctx,
+            canonical=canonical,
+            est_input_tokens=estimate_input_tokens(canonical),
+            started=time.monotonic(),
+            verbose_route=options.debug,
+            entry=RequestLogEntry(
+                id=ctx.request_id,
+                organization_id=p.organization_id,
+                project_id=p.project_id,
+                api_key_id=p.api_key_id,
+                endpoint=ENDPOINT,
+                requested_model=body.model,
+                stream=body.stream,
+                client_request_id=ctx.client_request_id,
+                end_user=body.user,
+                metadata=dict(options.metadata or {}),
+            ),
+        )
+
+    async def _route(self, prep: _Prepared) -> RoutingDecision:
+        body, p = prep.body, prep.ctx.principal
+        routing = body.options.routing
+        catalog = await self._catalog.get()
+        tenant = await self._policies.get(p.organization_id, p.project_id)
+        decision = await self._router.route(
+            RoutingRequest(
+                requested_model=body.model,
+                required_capabilities=required_capabilities(body, prep.canonical),
+                est_input_tokens=prep.est_input_tokens,
+                max_output_tokens=body.output_limit,
+                seed=prep.ctx.request_id,
+                client_strategy=routing.strategy if routing else None,
+                client_constraints=RoutingConstraints(
+                    max_cost_usd=routing.max_cost_usd, max_latency_ms=routing.max_latency_ms
+                )
+                if routing
+                else RoutingConstraints(),
+                client_fallback=routing.fallback if routing else None,
+            ),
+            catalog=catalog,
+            policies=tenant.routing,
+            access=tenant.access,
+        )
+        ROUTING_DECISIONS.labels(
+            strategy=decision.strategy, policy_scope=decision.policy.scope
+        ).inc()
+        for r in decision.rejected:
+            ROUTING_REJECTIONS.labels(reason=r.reason).inc()
+        prep.decision = decision
+        prep.entry.routing_policy_id = decision.policy.id
+        prep.entry.routing_decision = decision.to_dict(verbose=True)
+        prep.retry = RetryPolicy.from_settings(self._settings).with_overrides(decision.policy.retry)
+        return decision
+
+    def _build(self, prep: _Prepared) -> Any:
+        def build(cand: Candidate) -> ChatRequest:
+            return prep.canonical.model_copy(
+                update={"model": cand.model.provider_model_id, "max_tokens": cand.max_output_tokens}
+            )
+
+        return build
+
+    def _modelmesh_block(
+        self, prep: _Prepared, cand: Candidate, usage: Usage, cost: Decimal | None, attempts: int
+    ) -> dict[str, Any]:
+        assert prep.decision is not None
+        return {
+            "request_id": str(prep.ctx.request_id),
+            "provider": cand.model.provider,
+            "attempts": attempts,
+            "fallback": cand is not prep.decision.primary,
+            "cost_usd": str(cost) if cost is not None else None,
+            "usage_source": usage.source,
+            "route": prep.decision.to_dict(verbose=prep.verbose_route),
+        }
+
+    def _headers(self, prep: _Prepared, cand: Candidate, attempts: int) -> dict[str, str]:
+        assert prep.decision is not None
+        return {
+            "X-ModelMesh-Provider": cand.model.provider,
+            "X-ModelMesh-Model": cand.model.ref,
+            "X-ModelMesh-Attempts": str(attempts),
+            "X-ModelMesh-Route": _route_header(prep.decision),
+        }
+
+    def _record_usage(self, prep: _Prepared, cand: Candidate, usage: Usage) -> Decimal | None:
+        e = prep.entry
+        cost = cost_of(cand.model, usage)
+        e.final_provider = cand.model.provider
+        e.final_model_id = cand.model.id
+        e.input_tokens = usage.input_tokens
+        e.output_tokens = usage.output_tokens
+        e.cached_input_tokens = usage.cached_input_tokens
+        e.usage_source = usage.source
+        e.cost_usd = cost
+        TOKENS.labels(provider=cand.model.provider, model=cand.model.ref, direction="input").inc(
+            usage.input_tokens
+        )
+        TOKENS.labels(provider=cand.model.provider, model=cand.model.ref, direction="output").inc(
+            usage.output_tokens
+        )
+        return cost
+
+    async def _finish(self, prep: _Prepared, *, error: AppError | None = None) -> None:
+        e = prep.entry
+        total = time.monotonic() - prep.started
+        e.latency_ms = int(total * 1000)
+        overhead = max(0.0, total - _provider_time_s(e.attempts))
+        e.gateway_overhead_ms = int(overhead * 1000)
+        if error is not None:
+            e.status = "error"
+            e.http_status = error.status_code
+            e.error_type = error.error_type
+            e.error_code = error.code
+        GATEWAY_OVERHEAD.observe(overhead)
+        GATEWAY_REQUESTS.labels(
+            endpoint=ENDPOINT, status=e.status, stream=str(e.stream).lower()
+        ).inc()
+        await self._request_log.write(e)
+
+    # --- non-streaming --------------------------------------------------------------------
+
+    async def complete(self, body: GatewayChatRequest, ctx: GatewayContext) -> GatewayResponse:
+        prep = self._begin(body, ctx)
+        p = ctx.principal
+        fp = fingerprint(body.model_dump(mode="json", exclude_none=True))
+        if ctx.idempotency_key:
+            stored = await self._idempotency.begin(p.organization_id, ctx.idempotency_key, fp)
+            if stored is not None:
+                return GatewayResponse(
+                    stored.body,
+                    {**stored.headers, "X-ModelMesh-Idempotent-Replay": "true"},
+                    stored.status_code,
+                )
+        try:
+            decision = await self._route(prep)
+            try:
+                result = await self._executor.complete(
+                    decision, self._build(prep), deadline=self._deadline(prep), retry=prep.retry
+                )
+            except ExecutionFailedError as exc:
+                prep.entry.attempts = exc.attempts
+                raise execution_error(exc) from exc
+        except AppError as err:
+            if ctx.idempotency_key:
+                await self._idempotency.release(p.organization_id, ctx.idempotency_key)
+            await self._finish(prep, error=err)
+            raise
+
+        cand, resp = result.candidate, result.response
+        prep.entry.attempts = result.attempts
+        prep.entry.fallback_used = result.fallback_used
+        usage = settle_usage(resp.usage, prep.canonical, resp.content)
+        cost = self._record_usage(prep, cand, usage)
+        attempts = sum(a.outcome in ("success", "error") for a in result.attempts)
+        response = GatewayResponse(
+            completion_body(
+                completion_id=f"chatcmpl-{ctx.request_id.hex}",
+                created=int(time.time()),
+                model=cand.model.ref,
+                content=resp.content,
+                finish=resp.finish_reason,
+                usage=usage,
+                modelmesh=self._modelmesh_block(prep, cand, usage, cost, attempts),
+            ),
+            self._headers(prep, cand, attempts),
+        )
+        await self._finish(prep)
+        if ctx.idempotency_key:
+            await self._idempotency.complete(
+                p.organization_id,
+                ctx.idempotency_key,
+                fp,
+                StoredResponse(response.status_code, response.body, response.headers),
+            )
+        return response
+
+    def _deadline(self, prep: _Prepared) -> float:
+        limit = (
+            self._settings.stream_deadline_s
+            if prep.body.stream
+            else self._settings.request_deadline_s
+        )
+        return prep.started + limit
+
+    # --- streaming ------------------------------------------------------------------------
+
+    async def stream(self, body: GatewayChatRequest, ctx: GatewayContext) -> GatewayStream:
+        """Everything up to the first provider event happens here, so routing and provider
+        failures still produce a normal JSON error response with the right status code."""
+        if ctx.idempotency_key:
+            raise InvalidRequestError(
+                "Idempotency-Key is not supported for streaming requests.",
+                code="idempotency_not_supported",
+            )
+        prep = self._begin(body, ctx)
+        try:
+            decision = await self._route(prep)
+            try:
+                start = await self._executor.start_stream(
+                    decision, self._build(prep), deadline=self._deadline(prep), retry=prep.retry
+                )
+            except ExecutionFailedError as exc:
+                prep.entry.attempts = exc.attempts
+                raise execution_error(exc) from exc
+        except AppError as err:
+            await self._finish(prep, error=err)
+            raise
+        prep.entry.attempts = start.attempts
+        prep.entry.fallback_used = start.fallback_used
+        attempts = sum(a.outcome in ("success", "error") for a in start.attempts)
+        prep.entry.ttft_ms = int((time.monotonic() - prep.started) * 1000)
+        return GatewayStream(
+            self._stream_events(prep, start, attempts),
+            {**self._headers(prep, start.candidate, attempts), "Cache-Control": "no-cache"},
+        )
+
+    async def _stream_events(
+        self, prep: _Prepared, start: StreamStart, attempts: int
+    ) -> AsyncIterator[bytes]:
+        cand = start.candidate
+        cid = f"chatcmpl-{prep.ctx.request_id.hex}"
+        created = int(time.time())
+        model = cand.model.ref
+        include_usage = bool(prep.body.stream_options and prep.body.stream_options.include_usage)
+        deadline = self._deadline(prep)
+        acc = StreamAccumulator()
+        provider_error: ProviderError | None = None
+        app_error: AppError | None = None
+        cancelled = False
+
+        def chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
+            return sse(
+                chunk_body(
+                    completion_id=cid, created=created, model=model, delta=delta, finish=finish
+                )
+            )
+
+        try:
+            yield chunk({"role": "assistant", "content": ""})
+            async for event in _with_heartbeat(
+                start.first_event, start.events, self._settings.stream_heartbeat_s, deadline
+            ):
+                if event is None:
+                    yield SSE_PING
+                    continue
+                acc.add(event)
+                if isinstance(event, StreamDelta) and event.content:
+                    yield chunk({"content": event.content})
+            yield chunk({}, finish_reason(acc.finish_reason))
+            usage = settle_usage(acc.usage, prep.canonical, acc.text)
+            cost = self._record_usage(prep, cand, usage)
+            if include_usage:
+                final = chunk_body(completion_id=cid, created=created, model=model, delta={})
+                final["choices"] = []
+                final["usage"] = usage_body(usage)
+                final["modelmesh"] = self._modelmesh_block(prep, cand, usage, cost, attempts)
+                yield sse(final)
+            yield SSE_DONE
+        except ProviderError as exc:
+            provider_error = exc
+            app_error = execution_error(ExecutionFailedError("all_failed", start.attempts, exc))
+            yield sse(_error_event(app_error, prep.ctx.request_id))
+        except _DeadlineError:
+            app_error = GatewayTimeoutError(
+                "The stream exceeded its deadline.", code="deadline_exceeded"
+            )
+            yield sse(_error_event(app_error, prep.ctx.request_id))
+        except (asyncio.CancelledError, GeneratorExit):
+            cancelled = True
+            raise
+        finally:
+            # The client may have disconnected (cancellation); finish bookkeeping regardless.
+            with anyio.CancelScope(shield=True):
+                await _aclose(start.events)
+                total = time.monotonic() - start.started_monotonic
+                await self._executor.finish_stream(
+                    start, error=provider_error, total_latency_s=total
+                )
+                if acc.text and prep.entry.output_tokens is None:
+                    usage = settle_usage(acc.usage, prep.canonical, acc.text)
+                    self._record_usage(prep, cand, usage)
+                if cancelled:
+                    prep.entry.status = "cancelled"
+                    prep.entry.http_status = 499
+                await self._finish(prep, error=app_error)
+
+
+class _DeadlineError(Exception):
+    pass
+
+
+def _error_event(err: AppError, request_id: uuid.UUID) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": err.message,
+            "type": err.error_type,
+            "code": err.code,
+            "param": None,
+            "request_id": str(request_id),
+        }
+    }
+
+
+async def _with_heartbeat[T](
+    first: T, rest: AsyncIterator[T], interval_s: float, deadline: float
+) -> AsyncIterator[T | None]:
+    """Yield ``first`` then the rest of the stream; yield ``None`` whenever ``interval_s``
+    passes without an event (the caller sends an SSE comment so proxies keep the connection
+    open). Raises ``_DeadlineError`` once the monotonic ``deadline`` passes."""
+    yield first
+    pending: asyncio.Future[T] | None = None
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _DeadlineError
+            if pending is None:
+                pending = asyncio.ensure_future(anext(rest))
+            done, _ = await asyncio.wait({pending}, timeout=min(interval_s, remaining))
+            if not done:
+                if time.monotonic() >= deadline:
+                    raise _DeadlineError
+                yield None
+                continue
+            task, pending = pending, None
+            try:
+                value = task.result()
+            except StopAsyncIteration:
+                return
+            yield value
+    finally:
+        if pending is not None:
+            pending.cancel()
+            with suppress(asyncio.CancelledError, StopAsyncIteration, ProviderError):
+                await pending
+
+
+async def _aclose(events: AsyncIterator[Any]) -> None:
+    aclose = getattr(events, "aclose", None)
+    if aclose is not None:
+        with suppress(Exception):
+            await aclose()

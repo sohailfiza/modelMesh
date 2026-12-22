@@ -53,7 +53,7 @@ services:
 
   migrate:
     build: ./backend
-    command: ["alembic", "upgrade", "head"]
+    command: ["sh", "-c", "alembic upgrade head && python -m app.cli sync-catalog"]
     environment: *backend-env
     depends_on:
       postgres:

@@ -11,11 +11,12 @@ from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin, ops
+from app.api import admin, gateway, ops
 from app.api.errors import install_error_handlers
 from app.core.redis import RedisClient
 from app.core.settings import Settings, get_settings
 from app.database.session import Database
+from app.gateway.container import build_gateway
 from app.observability.logging import configure_logging, get_logger
 from app.observability.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
 from app.observability.tracing import setup_tracing
@@ -41,6 +42,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db = Database(settings)
         app.state.redis = RedisClient(settings)
         app.state.providers = ProviderRegistry.from_settings(settings)
+        app.state.gateway = build_gateway(
+            settings, app.state.db, app.state.redis, app.state.providers
+        )
         app.state.expected_revision = expected_migration_head()
         log.info("startup", env=settings.env, version=settings.version)
         try:
@@ -73,5 +77,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     install_error_handlers(app)
     app.include_router(ops.router)
     app.include_router(admin.router)
+    app.include_router(gateway.router)
     setup_tracing(app, settings)
     return app

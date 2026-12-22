@@ -41,3 +41,26 @@ async def test_create_admin_rejects_short_password(
 ) -> None:
     monkeypatch.setenv("MODELMESH_ADMIN_PASSWORD", "short")
     assert await cli._create_admin("x@example.com", None) == 2
+
+
+@pytest.mark.usefixtures("cli_env")
+async def test_sync_catalog_is_idempotent(app: FastAPI, session: AsyncSession) -> None:
+    from app.database.models import LLMModel, ModelPricing, Provider
+
+    assert await cli._sync_catalog() == 0
+    providers = (await session.scalars(select(Provider.slug))).all()
+    assert set(providers) == {"openai", "anthropic", "gemini", "mock"}
+    models = len((await session.scalars(select(LLMModel))).all())
+    prices = len((await session.scalars(select(ModelPricing))).all())
+    assert models == prices > 0
+    # An admin edit survives a re-sync, and nothing is duplicated.
+    echo = await session.scalar(select(LLMModel).where(LLMModel.name == "echo"))
+    assert echo is not None
+    echo.status = "disabled"
+    await session.commit()
+    assert await cli._sync_catalog() == 0
+    session.expire_all()
+    assert len((await session.scalars(select(LLMModel))).all()) == models
+    assert (
+        await session.scalar(select(LLMModel.status).where(LLMModel.name == "echo")) == "disabled"
+    )

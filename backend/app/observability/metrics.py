@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 HTTP_REQUESTS = Counter(
     "mm_http_requests_total",
@@ -29,3 +29,49 @@ DEPENDENCY_ERRORS = Counter(
 
 def render_latest() -> tuple[bytes, str]:
     return generate_latest(), CONTENT_TYPE_LATEST
+
+
+# --- Gateway / routing / reliability -------------------------------------------------------
+# Label values are bounded: providers and model refs come from the registry, never from clients.
+
+GATEWAY_REQUESTS = Counter(
+    "mm_gateway_requests_total",
+    "Gateway requests by outcome.",
+    ["endpoint", "status", "stream"],
+)
+PROVIDER_ATTEMPTS = Counter(
+    "mm_provider_attempts_total",
+    "Provider call attempts by outcome (success or ProviderErrorKind).",
+    ["provider", "model", "outcome"],
+)
+PROVIDER_LATENCY = Histogram(
+    "mm_provider_latency_seconds",
+    "Provider call latency (successful non-stream calls; time to first event for streams).",
+    ["provider", "model"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128),
+)
+GATEWAY_OVERHEAD = Histogram(
+    "mm_gateway_overhead_seconds",
+    "Gateway time excluding provider calls.",
+    buckets=(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1),
+)
+ROUTING_DECISIONS = Counter(
+    "mm_routing_decisions_total", "Routing decisions.", ["strategy", "policy_scope"]
+)
+ROUTING_REJECTIONS = Counter(
+    "mm_routing_rejections_total", "Candidates rejected by routing filters.", ["reason"]
+)
+RETRIES = Counter("mm_retries_total", "Retries of a provider call.", ["provider", "error_kind"])
+FALLBACKS = Counter("mm_fallbacks_total", "Requests answered by a fallback candidate.")
+TOKENS = Counter("mm_tokens_total", "Tokens processed.", ["provider", "model", "direction"])
+CIRCUIT_STATE = Gauge(
+    "mm_circuit_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", ["key"]
+)
+CIRCUIT_TRANSITIONS = Counter(
+    "mm_circuit_transitions_total",
+    "Circuit breaker transitions.",
+    ["key", "from_state", "to_state"],
+)
+REQUEST_LOG_FAILURES = Counter(
+    "mm_request_log_failures_total", "Request-log writes that failed (response still served)."
+)

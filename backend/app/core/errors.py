@@ -86,3 +86,17 @@ class ServiceUnavailableError(AppError):
     error_type = "service_unavailable"
     default_code = "dependency_unavailable"
     default_message = "A required dependency is unavailable."
+
+
+class BadGatewayError(AppError):
+    status_code = 502
+    error_type = "provider_error"
+    default_code = "all_candidates_failed"
+    default_message = "The upstream model provider failed to produce a response."
+
+
+class GatewayTimeoutError(AppError):
+    status_code = 504
+    error_type = "upstream_timeout"
+    default_code = "provider_timeout"
+    default_message = "The upstream model provider did not respond in time."

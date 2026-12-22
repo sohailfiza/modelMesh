@@ -28,6 +28,19 @@ docker compose exec -e MODELMESH_ADMIN_PASSWORD='choose-a-long-password' \
 curl localhost:8000/ready
 ```
 
+Create a project and an API key through the admin API (`POST /admin/v1/auth/login`, then
+`POST /admin/v1/orgs/{org_id}/projects` and `.../projects/{id}/api-keys`), and call the gateway.
+It works without any paid provider key, using the built-in mock models:
+
+```bash
+curl localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MODELMESH_KEY" -H 'content-type: application/json' \
+  -d '{"model": "mock/echo", "messages": [{"role": "user", "content": "hello"}]}'
+```
+
+Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` to enable real providers, then
+register their models with `POST /admin/v1/models`. Real requests are billed by the vendor.
+
 See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop, tests and
 troubleshooting.
 
@@ -40,6 +53,8 @@ troubleshooting.
 - [Low-level design](docs/LLD.md): interfaces and algorithms for providers, routing, reliability,
   billing, limits, caching and evaluation
 - [Provider integration guide](docs/PROVIDER_INTEGRATION.md): adapter contract, error policy, vendor notes, adding a provider
+- [Routing engine](docs/ROUTING_ENGINE.md): policies, filters, strategies, explanations
+- [Reliability](docs/RELIABILITY.md): retries, circuit breaker, fallback, streaming, idempotency
 - [Database design](docs/DATABASE_DESIGN.md): schema, ERD, isolation, transactions, retention
 - [API design](docs/API_DESIGN.md): gateway, admin and ops contracts
 - [Architecture decision records](docs/adr/README.md)

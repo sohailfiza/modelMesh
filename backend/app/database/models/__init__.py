@@ -1,6 +1,9 @@
 """Import every ORM model so ``Base.metadata`` is complete (used by Alembic and tests)."""
 
 from app.database.models.audit import AuditLog
+from app.database.models.catalog import LLMModel, ModelPricing, Provider
+from app.database.models.policies import AccessPolicy, RoutingPolicy
+from app.database.models.requests import RequestAttempt, RequestLog
 from app.database.models.tenancy import (
     ApiKey,
     Membership,
@@ -10,7 +13,26 @@ from app.database.models.tenancy import (
     User,
 )
 
-__all__ = ["ApiKey", "AuditLog", "Membership", "Organization", "Project", "RefreshToken", "User"]
+__all__ = [
+    "AccessPolicy",
+    "ApiKey",
+    "AuditLog",
+    "LLMModel",
+    "Membership",
+    "ModelPricing",
+    "Organization",
+    "Project",
+    "Provider",
+    "RefreshToken",
+    "RequestAttempt",
+    "RequestLog",
+    "RoutingPolicy",
+    "User",
+]
 
 # Tables whose rows belong to exactly one tenant. Used by the tenant-isolation metadata test.
-TENANT_SCOPED_TABLES = frozenset({"memberships", "projects", "api_keys"})
+TENANT_SCOPED_TABLES = frozenset(
+    {"memberships", "projects", "api_keys", "access_policies", "requests", "request_attempts"}
+)
+# Tables with a nullable organization_id: NULL = platform-wide row, otherwise tenant-owned.
+PLATFORM_OR_TENANT_TABLES = frozenset({"audit_logs", "routing_policies"})

@@ -543,8 +543,7 @@ Metrics: `mm_cache_requests_total{layer=exact|semantic,result=hit|miss|bypass}` 
 
 ## 9. Gateway pipeline
 
-`ChatCompletionPipeline` is a sequence of small step objects that share a `RequestState`. That
-makes the order explicit and lets each step be tested on its own.
+Target order (all phases):
 
 ```
 Authenticate → Validate → Idempotency → RenderPrompt → AssignExperiment → Route
@@ -552,8 +551,22 @@ Authenticate → Validate → Idempotency → RenderPrompt → AssignExperiment 
   → Persist → Respond
 ```
 
-Every step gets an OTel span and adds to `RequestState.timings`. The `requests` row stores a
-gateway-overhead figure, which is total time minus the time spent in provider calls.
+**Implemented (Phase 3):** `ChatCompletionService` (`app/gateway/service.py`) runs
+Authenticate → Validate → Idempotency → Route → Execute → usage and cost → Persist → Respond.
+The other steps are inserted by later phases. The steps are small methods on one service rather
+than separate step objects: with this few steps, one explicit method body is easier to follow,
+and the steps it delegates to (router, executor, request log, idempotency store) are each
+unit-tested on their own.
+
+- The object graph is built once per process by `gateway/container.py` and stored on
+  `app.state.gateway`. There is no global state, and tests build their own graph.
+- The `requests` row stores `gateway_overhead_ms`: total time minus provider attempt time and
+  retry sleeps.
+- For streams, `ttft_ms` is the time to the first provider event.
+- The request-log write is synchronous and best effort. A failed write is logged and counted
+  (`mm_request_log_failures_total`) and does not fail the response, which the provider has
+  already produced.
+- OTel spans per step are added in Phase 9. Phase 3 relies on the FastAPI request span.
 
 ## 10. Prompts
 

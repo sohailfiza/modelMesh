@@ -110,3 +110,72 @@ def test_every_table_with_organization_id_is_classified() -> None:
         and t.name not in TENANT_SCOPED_TABLES
     }
     assert unclassified == set()
+
+
+async def test_policies_are_tenant_isolated(app: FastAPI, client: httpx.AsyncClient) -> None:
+    from app.catalog.sync import sync_catalog
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    a = await create_tenant(app, client, "alpha")
+    b = await create_tenant(app, client, "beta")
+    policy = await client.post(
+        f"/admin/v1/orgs/{a.org_id}/routing-policies",
+        json={"name": "secret", "strategy": "priority", "candidates": [{"model": "mock/echo"}]},
+        headers=a.owner.headers,
+    )
+    pid = policy.json()["id"]
+    # B cannot see or touch A's policy, neither via A's org path nor via B's own org path.
+    for url in (
+        f"/admin/v1/orgs/{a.org_id}/routing-policies/{pid}",
+        f"/admin/v1/orgs/{b.org_id}/routing-policies/{pid}",
+    ):
+        assert (await client.get(url, headers=b.owner.headers)).status_code == 404
+        assert (await client.delete(url, headers=b.owner.headers)).status_code == 404
+    assert (
+        await client.get(f"/admin/v1/orgs/{b.org_id}/routing-policies", headers=b.owner.headers)
+    ).json() == []
+    # B cannot target A's project in its own policies or access policy.
+    cross = await client.post(
+        f"/admin/v1/orgs/{b.org_id}/routing-policies",
+        json={
+            "name": "x",
+            "project_id": a.project_id,
+            "strategy": "priority",
+            "candidates": [{"model": "mock/echo"}],
+        },
+        headers=b.owner.headers,
+    )
+    assert cross.status_code == 404
+    url = f"/admin/v1/orgs/{b.org_id}/projects/{a.project_id}/access-policy"
+    assert (await client.get(url, headers=b.owner.headers)).status_code == 404
+    # A's alias is not resolvable with B's key.
+    key_b = await create_api_key(client, b)
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "secret", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": f"Bearer {key_b['key']}"},
+    )
+    assert (resp.status_code, resp.json()["error"]["code"]) == (400, "unknown_model")
+
+
+async def test_request_logs_carry_the_callers_tenant(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    from sqlalchemy import select
+
+    from app.catalog.sync import sync_catalog
+    from app.database.models import RequestLog
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    a = await create_tenant(app, client, "alpha")
+    key = await create_api_key(client, a)
+    await client.post(
+        "/v1/chat/completions",
+        json={"model": "mock/echo", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": f"Bearer {key['key']}"},
+    )
+    async with app.state.db.sessionmaker() as s:
+        rows = (await s.scalars(select(RequestLog))).all()
+    assert [(str(r.organization_id), str(r.project_id)) for r in rows] == [(a.org_id, a.project_id)]

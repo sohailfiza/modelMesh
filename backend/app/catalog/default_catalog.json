@@ -1,0 +1,35 @@
+{
+  "_comment": "Seed catalog loaded by `python -m app.cli sync-catalog`. Inserts missing rows only; it never overwrites admin edits. Mock-model prices are SYNTHETIC, chosen so routing strategies can be demonstrated and tested; they are not real prices.",
+  "providers": [
+    {"slug": "openai", "display_name": "OpenAI"},
+    {"slug": "anthropic", "display_name": "Anthropic"},
+    {"slug": "gemini", "display_name": "Google Gemini"},
+    {"slug": "mock", "display_name": "Mock (built-in, no network)"}
+  ],
+  "models": [
+    {"provider": "mock", "name": "echo", "provider_model_id": "echo",
+     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
+     "default_max_output_tokens": 1024,
+     "pricing": {"input_per_mtok": "0.10", "output_per_mtok": "0.40", "notes": "synthetic"}},
+    {"provider": "mock", "name": "lorem", "provider_model_id": "lorem",
+     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
+     "default_max_output_tokens": 1024,
+     "pricing": {"input_per_mtok": "0.15", "output_per_mtok": "0.60", "notes": "synthetic"}},
+    {"provider": "mock", "name": "json", "provider_model_id": "json",
+     "capabilities": ["chat", "streaming", "json_mode", "json_schema"], "context_window": 32768,
+     "max_output_tokens": 4096, "default_max_output_tokens": 1024,
+     "pricing": {"input_per_mtok": "0.20", "output_per_mtok": "0.80", "notes": "synthetic"}},
+    {"provider": "mock", "name": "slow", "provider_model_id": "lorem+latency-300ms+tpt-10ms",
+     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
+     "default_max_output_tokens": 256,
+     "pricing": {"input_per_mtok": "0.50", "output_per_mtok": "1.00", "notes": "synthetic"}},
+    {"provider": "mock", "name": "flaky", "provider_model_id": "echo+fail-rate-0.3",
+     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
+     "default_max_output_tokens": 1024,
+     "pricing": {"input_per_mtok": "0.60", "output_per_mtok": "1.20", "notes": "synthetic"}},
+    {"provider": "mock", "name": "down", "provider_model_id": "echo+error-503",
+     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
+     "default_max_output_tokens": 1024,
+     "pricing": {"input_per_mtok": "1.00", "output_per_mtok": "2.00", "notes": "synthetic"}}
+  ]
+}
