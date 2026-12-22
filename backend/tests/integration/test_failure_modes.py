@@ -1,4 +1,4 @@
-"""Behavior when Redis is unavailable (HLD §6.2): auth paths fail open to Postgres."""
+"""Behavior when Redis or Postgres is unavailable (HLD §6.2)."""
 
 from collections.abc import AsyncIterator
 
@@ -134,3 +134,123 @@ async def test_cache_is_bypassed_without_redis(
         row = await s.scalar(select(RequestLog).where(RequestLog.organization_id == tenant.org_id))
     assert row is not None
     assert row.cache_result == "bypass"
+
+
+# --- Postgres unavailable ---------------------------------------------------------------------
+
+
+@pytest.fixture
+async def db_down_client(migrated_db: str) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app(
+        make_settings(
+            database_url="postgresql+asyncpg://nobody:nothing@127.0.0.1:1/none",
+            database_pool_timeout_s=0.5,
+        )
+    )
+    _install_test_routes(app)
+    async with LifespanManager(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            yield c
+
+
+async def test_database_outage_is_a_structured_503(db_down_client: httpx.AsyncClient) -> None:
+    # Login and an uncached API key both need Postgres.
+    resp = await db_down_client.post(
+        "/admin/v1/auth/login", json={"email": "a@b.example.com", "password": "x" * 12}
+    )
+    assert resp.status_code == 503, resp.text
+    body = resp.json()["error"]
+    assert (body["type"], body["code"]) == ("service_unavailable", "database_unavailable")
+    assert "127.0.0.1" not in resp.text
+    assert "nobody" not in resp.text
+    assert resp.headers["retry-after"] == "5"
+
+    resp = await db_down_client.post(
+        "/v1/chat/completions",
+        json={"model": "mock/echo", "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": "Bearer mm_live_abcdefgh_" + "x" * 43},
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == "database_unavailable"
+
+
+async def test_request_log_failure_does_not_fail_the_response(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.catalog.sync import sync_catalog
+    from app.observability.metrics import REQUEST_LOG_FAILURES
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    tenant = await create_tenant(app, client, "acme")
+    key = await create_api_key(client, tenant)
+    headers = {"Authorization": f"Bearer {key['key']}"}
+    body = {"model": "mock/echo", "messages": [{"role": "user", "content": "hi"}]}
+    assert (
+        await client.post("/v1/chat/completions", json=body, headers=headers)
+    ).status_code == 200
+
+    writer = app.state.gateway.chat._request_log
+    original = writer._sessionmaker
+    broken = create_async_engine(
+        "postgresql+asyncpg://nobody:nothing@127.0.0.1:1/none", pool_timeout=0.5
+    )
+    writer._sessionmaker = async_sessionmaker(broken)
+    before = REQUEST_LOG_FAILURES._value.get()
+    try:
+        resp = await client.post("/v1/chat/completions", json=body, headers=headers)
+    finally:
+        writer._sessionmaker = original
+        await broken.dispose()
+    # The provider already answered (and may have billed): the client still gets the answer.
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["choices"][0]["message"]["content"] == "Echo: hi"
+    assert REQUEST_LOG_FAILURES._value.get() == before + 1
+
+
+async def test_background_request_log_is_written_after_the_response(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """REQUEST_LOG_BACKGROUND (opt-in): the response does not wait for the
+    write; ``drain`` (called at shutdown) lands every pending row."""
+    import asyncio
+    import uuid
+
+    from app.catalog.sync import sync_catalog
+    from app.database.models import RequestLog
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    tenant = await create_tenant(app, client, "acme")
+    key = await create_api_key(client, tenant)
+    writer = app.state.gateway.chat.request_log
+    gate = asyncio.Event()
+    original_write = writer.write
+
+    async def slow_write(entry):  # type: ignore[no-untyped-def]
+        await gate.wait()  # hold the write until the response has been checked
+        return await original_write(entry)
+
+    writer._background, writer.write = True, slow_write
+    try:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={"model": "mock/echo", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": f"Bearer {key['key']}"},
+        )
+        assert resp.status_code == 200  # returned while the write is still held
+        assert writer.pending == 1
+        request_id = uuid.UUID(resp.json()["modelmesh"]["request_id"])
+        async with app.state.db.sessionmaker() as s:
+            assert await s.get(RequestLog, request_id) is None
+        gate.set()
+        await writer.drain()
+        assert writer.pending == 0
+        async with app.state.db.sessionmaker() as s:
+            assert await s.get(RequestLog, request_id) is not None
+    finally:
+        writer._background = False
+        del writer.write  # back to the class method

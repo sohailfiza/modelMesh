@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import NotFoundError
@@ -108,9 +108,12 @@ async def get_request(
             select(UsageRecord).where(UsageRecord.request_id == row.id).order_by(UsageRecord.id)
         )
     ).all()
+    # An expired payload is not shown even before the hourly retention job deletes it.
     payload = await session.scalar(
         select(RequestPayload).where(
-            RequestPayload.request_id == row.id, RequestPayload.organization_id == organization_id
+            RequestPayload.request_id == row.id,
+            RequestPayload.organization_id == organization_id,
+            RequestPayload.expires_at > func.now(),
         )
     )
     return {

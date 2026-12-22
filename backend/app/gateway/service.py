@@ -215,6 +215,10 @@ class ChatCompletionService:
         self._experiments = experiments
         self._payloads = payloads
 
+    @property
+    def request_log(self) -> RequestLogWriter:
+        return self._request_log
+
     # --- shared preparation ---------------------------------------------------------------
 
     async def _resolve(
@@ -720,7 +724,7 @@ class ChatCompletionService:
                 finish_reason=prep.response_finish,
                 status=e.status,
             )
-        await self._request_log.write(e)
+        await self._request_log.submit(e)
 
     # --- non-streaming --------------------------------------------------------------------
 

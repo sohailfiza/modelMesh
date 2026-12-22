@@ -25,17 +25,17 @@ from app.tenants.rbac import ApiKeyScope, Role
 _bearer = HTTPBearer(auto_error=False)
 
 
-def get_settings(request: Request) -> Settings:
+async def get_settings(request: Request) -> Settings:
     settings: Settings = request.app.state.settings
     return settings
 
 
-def get_database(request: Request) -> Database:
+async def get_database(request: Request) -> Database:
     db: Database = request.app.state.db
     return db
 
 
-def get_redis(request: Request) -> RedisClient:
+async def get_redis(request: Request) -> RedisClient:
     redis: RedisClient = request.app.state.redis
     return redis
 
@@ -47,7 +47,7 @@ async def get_session(
         yield session
 
 
-def get_request_meta(request: Request) -> RequestMeta:
+async def get_request_meta(request: Request) -> RequestMeta:
     state = request.scope.get("state", {})
     return RequestMeta(
         request_id=state.get("request_id"),

@@ -89,8 +89,8 @@ Column lists show the important fields. The full definitions live in the migrati
 
 ### 3.1 Tenancy and identity
 
-**organizations**: `id`, `name`, `slug varchar(63) UNIQUE` (CHECK lowercase format), `settings jsonb` (cache defaults, payload
-logging mode, retention days, Redis failure mode), `created_at`, `updated_at`, `deleted_at`.
+**organizations**: `id`, `name`, `slug varchar(63) UNIQUE` (CHECK lowercase format), `settings jsonb` (cache policy,
+`payload_logging`, `retention_days`, `audit_retention_days`, `budget_fail_open`; unknown keys rejected), `created_at`, `updated_at`, `deleted_at`.
 
 **users**: `id`, `email varchar(320) UNIQUE` (CHECK lowercase), `password_hash`, `display_name`, `is_platform_admin bool`,
 `last_login_at`, `deactivated_at`, timestamps.
@@ -230,9 +230,10 @@ never stored in `requests`.
 `started_at`.
 - Index on `(request_id)`.
 
-**request_payloads** (opt-in per project; purged by retention): `request_id PK FK`,
-`organization_id`, `request_body jsonb` (redacted), `response_body jsonb`, `expires_at`.
-- Index on `(expires_at)`.
+**request_payloads** (migration 0007; opt-in per organization or project; purged by retention):
+`request_id PK FK ON DELETE CASCADE`, `organization_id`, `request_body jsonb` (redacted,
+strings truncated at 32,000 characters), `response_body jsonb`, `expires_at`, `created_at`.
+- Indexes on `(expires_at)` and `(organization_id)`.
 
 **usage_records**: `id`, `request_id FK`, `attempt_id FK NULL`, `organization_id`, `project_id`,
 `api_key_id`, `provider`, `model_id FK`, `source` (gateway, evaluation), `input_tokens`,
@@ -379,8 +380,9 @@ default 100), `run_after`, `attempts`, `max_attempts` (default 5), `locked_by`, 
 ('user','api_key','system')`, `actor_id`, `action` (e.g. `api_key.revoke`), `target_type`,
 `target_id`, `changes jsonb` (redacted before/after), `ip inet`, `user_agent`, `request_id`,
 `created_at`.
-- Index on `(organization_id, created_at DESC)`. Append-only: the app role has no
-  UPDATE or DELETE grant, except the retention job's role.
+- Index on `(organization_id, created_at DESC)`. Append-only for tenant-scoped sessions: the
+  `modelmesh_tenant` role has no UPDATE or DELETE grant. The retention job deletes expired rows
+  as the owning role.
 
 ## 4. Tenant isolation strategy
 
@@ -391,8 +393,16 @@ default 100), `run_after`, `attempts`, `max_attempts` (default 5), `locked_by`, 
   endpoint.
 - **Redundant `organization_id` on child rows** (attempts, results, versions) lets a scoped query
   filter without joins and allows a future move to RLS.
-- **Postgres RLS** is *planned* as defense in depth ([ADR-0010](adr/0010-tenant-isolation.md)). It
-  would use `SET LOCAL app.org_id` per transaction plus policies on tenant tables.
+- **Postgres RLS** (migration 0008, implemented) as defense in depth
+  ([ADR-0010](adr/0010-tenant-isolation.md)). Tenant-scoped transactions switch to the
+  `modelmesh_tenant` role and set `modelmesh.org_id`, both transaction-local. Policies:
+  - 25 tenant tables: `organization_id = NULLIF(current_setting('modelmesh.org_id', true), '')::uuid`
+    for `USING` and `WITH CHECK`;
+  - `routing_policies`, `limit_policies`, `audit_logs`, `jobs`: read own or platform (`NULL`)
+    rows, write own rows only;
+  - `organizations`: `id = current org`;
+  - `alembic_version`: no access for the tenant role.
+  Worker, platform-admin, migration and CLI paths are not RLS-scoped.
 
 ## 5. Transactions
 
@@ -410,9 +420,14 @@ default 100), `run_after`, `attempts`, `max_attempts` (default 5), `locked_by`, 
   monthly **range partitioning on `created_at`**, which is not enabled initially. The migration
   path is documented: create a partitioned parent, attach the existing table as the first
   partition, and have the worker create partitions ahead of time.
-- Retention, configured per org:
-  - `request_payloads` are purged by `expires_at`
-  - `requests` metadata is kept 400 days by default
-  - `audit_logs` are kept 365 days by default
-- Analytics read from `requests` and `usage_records` directly using the indexes above. A daily
-  rollup table (`usage_daily`) will be added only if Phase 9 query benchmarks show it is needed.
+- Retention, enforced hourly by the worker's `retention.purge` job (batches of 5,000 rows):
+  - `request_payloads` are purged by `expires_at` (payload retention 1–365 days, default 30);
+  - `requests` older than the organization's `retention_days` (31–3650) are deleted, cascading
+    to attempts, usage records and payloads. **Unset by default: kept indefinitely**;
+  - `audit_logs` older than `audit_retention_days` (90–3650) are deleted. **Unset by default.**
+  - *(Phase 0 proposed 400- and 365-day defaults; they were dropped because silently deleting
+    billing and audit history is the riskier default.)*
+- Analytics read from `requests` and `usage_records` directly using the indexes above. Phase 9
+  benchmarks: 30-day aggregates over 166k rows of one organization take 0.1–0.25 s; the request
+  log page about 2 ms ([BENCHMARKS.md](BENCHMARKS.md)). A daily rollup table is on the
+  [roadmap](ROADMAP.md) for much larger tenants.

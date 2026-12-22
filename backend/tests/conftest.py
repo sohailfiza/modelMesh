@@ -68,6 +68,8 @@ def make_settings(**overrides: Any) -> Settings:
         "maintenance_enabled": False,
         # Lexical test embedder: deterministic, no model download. FastEmbed has its own test.
         "embedding_provider": "hash",
+        # Tests read request rows right after the response; the background mode has its own test.
+        "request_log_background": False,
     }
     base.update(overrides)
     return Settings(**base)

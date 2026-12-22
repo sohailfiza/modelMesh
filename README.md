@@ -1,7 +1,7 @@
 # ModelMesh
 
 An AI gateway and evaluation platform. It provides one OpenAI-compatible API in front of OpenAI,
-Anthropic and Google Gemini. Planned capabilities:
+Anthropic and Google Gemini, with:
 
 - deterministic policy-based routing
 - retries, circuit breakers and fallbacks
@@ -12,22 +12,21 @@ Anthropic and Google Gemini. Planned capabilities:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phases 0–8 complete.** Implemented so far:
-> - auth, tenancy, RBAC and the audit log
-> - OpenAI, Anthropic and Gemini adapters (mock-tested; not yet run against the live APIs)
+> **Status: Phases 0–9 complete** (local only; never deployed). Implemented:
+> - auth, tenancy, RBAC, the audit log, and Postgres row-level security as a second isolation layer
+> - OpenAI, Anthropic and Gemini adapters (mock-tested; **not yet run against the live APIs**)
 > - the unified chat API with streaming
 > - deterministic routing, retries, circuit breakers and fallback
 > - usage and cost accounting, Redis rate limits, budget reservations, and analytics
 > - exact (Redis) and semantic (pgvector + local embeddings) response caching
 > - the evaluation engine: versioned datasets, multi-model runs on a Postgres job queue,
 >   deterministic metrics, LLM-as-a-judge, and statistical comparison reports
-> - prompt management (immutable versions, labels and rollback, rendering in the gateway) and
->   A/B experiments on live traffic with feedback and significance-checked results
-> - the admin dashboard (React): analytics, tenants and keys, providers and models, routing,
->   budgets, request logs, evaluations, experiments, prompts, system health and the audit log
+> - prompt management and A/B experiments on live traffic with feedback
+> - the admin dashboard (React, 18 pages)
+> - tracing (API, database, Redis, provider calls, jobs), Prometheus metrics and alert rules,
+>   opt-in payload logging with retention, and reproducible benchmarks
 >
-> Full tracing (database, Redis and HTTP client spans), load tests and the security hardening
-> pass are Phase 9. See
+> CI is written but has never run on GitHub. See
 > [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): only capabilities marked ✅
 > there exist.
 
@@ -68,8 +67,12 @@ The dashboard is at http://localhost:3000; sign in with the admin created above.
 development with hot reload, run `make fe-install` once and then `make fe-dev`
 (http://localhost:5173, proxying to the API on :8000). See [Dashboard](docs/DASHBOARD.md).
 
-See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop, tests and
-troubleshooting.
+Traces and metrics: `docker compose --profile observability up -d` with
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318` in `.env` starts Jaeger (http://localhost:16686)
+and Prometheus (http://localhost:9090). See [Observability](docs/OBSERVABILITY.md).
+
+See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop and tests, and
+[Troubleshooting](docs/TROUBLESHOOTING.md) when something fails.
 
 ## Design documents
 
@@ -88,14 +91,23 @@ troubleshooting.
 - [Dashboard](docs/DASHBOARD.md): architecture, sessions, filters, chart conventions, page-to-endpoint map
 - [Database design](docs/DATABASE_DESIGN.md): schema, ERD, isolation, transactions, retention
 - [API design](docs/API_DESIGN.md): gateway, admin and ops contracts
+- [Security](docs/SECURITY.md): threat model, authentication, isolation, retention, audit results
+- [Observability](docs/OBSERVABILITY.md): spans, metrics, PromQL, alert rules
+- [Testing](docs/TESTING.md): suites, failure tests, how to run
+- [Benchmarks](docs/BENCHMARKS.md): method and measured results
+- [Deployment](docs/DEPLOYMENT.md): Compose, configuration, production checklist
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Product requirements](docs/PRD.md) and [software requirements](docs/SRS.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Project summary for resumes and interviews](docs/RESUME_PROJECT.md)
 - [Architecture decision records](docs/adr/README.md)
 
-## Planned stack
+## Stack
 
 | Area | Technologies |
 |---|---|
 | Backend | Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 (async), Alembic, HTTPX |
-| Data | PostgreSQL 16 + pgvector, Redis |
-| Frontend | React, TypeScript, Vite, Tailwind, Recharts |
+| Data | PostgreSQL 16 + pgvector, Redis 7, FastEmbed (local ONNX embeddings) |
+| Frontend | React 19, TypeScript, Vite, Tailwind CSS, Recharts, TanStack Query |
 | Observability | OpenTelemetry, Prometheus, structlog |
 | Tooling | Docker Compose, GitHub Actions, pytest, Ruff, MyPy |

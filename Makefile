@@ -28,7 +28,7 @@ migrate: ## Apply migrations to the local database
 
 .PHONY: dev
 dev: ## Run the API locally with reload (needs `make infra`)
-	$(UV) uvicorn app.main:create_app --factory --reload --port 8000
+	$(UV) uvicorn app.main:create_app --factory --reload --port 8000 --no-proxy-headers
 
 .PHONY: worker
 worker: ## Run the background job worker locally (evaluation runs, maintenance)

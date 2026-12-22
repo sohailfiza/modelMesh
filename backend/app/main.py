@@ -70,6 +70,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 warmup.cancel()
             if maintenance is not None:
                 await maintenance.stop()
+            # Request-log writes scheduled after responses must land before the pool closes.
+            await app.state.gateway.chat.request_log.drain()
             await app.state.providers.aclose()
             await app.state.redis.close()
             await app.state.db.dispose()
@@ -92,7 +94,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         expose_headers=["X-ModelMesh-Request-ID", "X-Request-ID"],
     )
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
-    app.add_middleware(RequestContextMiddleware, trust_proxy_headers=settings.trust_proxy_headers)
+    app.add_middleware(
+        RequestContextMiddleware,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        trusted_proxy_hops=settings.trusted_proxy_hops,
+    )
 
     install_error_handlers(app)
     app.include_router(ops.router)

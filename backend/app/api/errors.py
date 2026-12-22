@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import math
+import socket
 from typing import Any
 
+import asyncpg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy import exc as sa_exc
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.errors import AppError
 from app.observability.logging import get_logger
+from app.observability.metrics import DEPENDENCY_ERRORS
 
 log = get_logger("modelmesh.errors")
 
@@ -100,6 +104,35 @@ async def _http_error(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
+# Connection-level failures reaching Postgres. Query errors (constraint violations, bad SQL) are
+# not in this list: they stay 500s, because retrying will not fix them.
+DATABASE_UNAVAILABLE: tuple[type[Exception], ...] = (
+    ConnectionError,  # includes ConnectionRefusedError / ConnectionResetError from asyncpg
+    socket.gaierror,
+    sa_exc.OperationalError,
+    sa_exc.InterfaceError,
+    sa_exc.TimeoutError,  # connection pool exhausted
+    asyncpg.PostgresConnectionError,
+    asyncpg.CannotConnectNowError,
+)
+
+
+async def _database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    DEPENDENCY_ERRORS.labels("postgres", "request").inc()
+    log.error("database_unavailable", exc_type=type(exc).__name__)
+    return JSONResponse(
+        error_body(
+            message="The service is temporarily unavailable. Retry shortly.",
+            type_="service_unavailable",
+            code="database_unavailable",
+            param=None,
+            request_id=_request_id(request),
+        ),
+        status_code=503,
+        headers={"Retry-After": "5"},
+    )
+
+
 async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
     log.exception("unhandled_exception", exc_type=type(exc).__name__)
     return JSONResponse(
@@ -118,4 +151,6 @@ def install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AppError, _app_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(StarletteHTTPException, _http_error)
+    for exc_type in DATABASE_UNAVAILABLE:
+        app.add_exception_handler(exc_type, _database_unavailable)
     app.add_exception_handler(Exception, _unhandled)

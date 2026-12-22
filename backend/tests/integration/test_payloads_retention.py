@@ -123,6 +123,18 @@ async def test_enabled_payloads_are_redacted_truncated_and_role_gated(
         expected = utcnow() + timedelta(days=30)
         assert abs((row.expires_at - expected).total_seconds()) < 120
 
+    # Expired but not yet purged: no longer readable.
+    async with app.state.db.sessionmaker() as s:
+        await s.execute(
+            update(RequestPayload)
+            .where(RequestPayload.request_id == uuid.UUID(request_id))
+            .values(expires_at=utcnow() - timedelta(seconds=1))
+        )
+        await s.commit()
+    expired = await _detail(client, tenant, request_id)
+    assert expired["payload_stored"] is False
+    assert expired["payload"] is None
+
 
 async def test_project_setting_overrides_org_and_streams_and_errors_are_stored(
     app: FastAPI, client: httpx.AsyncClient

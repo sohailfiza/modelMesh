@@ -223,7 +223,7 @@ Redis is never the only copy of a business fact. Budget spend in Redis is a cach
 | Dependency down | Gateway behavior (default, configurable) |
 |---|---|
 | Redis | Rate limits fall back to a per-process limiter (fail-open, logged and counted in metrics). Requests from tenants with a **hard** budget are rejected with `503 budget_unavailable` (fail-closed). The cache is bypassed. Breakers use in-process state. `/ready` reports degraded. |
-| Postgres | Auth works only for keys already in the Redis auth cache. Completed-request records go to a Redis stream dead-letter buffer, which the worker replays. New admin operations fail with 503. `/ready` reports not ready. |
+| Postgres | Requests that need the database (admin operations, authentication of keys not in the 30 s Redis auth cache, routing data not in the in-process caches) fail with a structured `503 database_unavailable` and `Retry-After`. A request that was served but whose request-log write then fails still returns its response; the failure is counted in `mm_request_log_failures_total` and that row is lost. (A Redis dead-letter buffer with replay was designed but is not implemented; see ROADMAP.) `/ready` reports not ready. |
 | A provider | The circuit opens, and the router skips that provider for candidates until the probes succeed again. |
 
 ### 6.3 Security
@@ -231,16 +231,22 @@ Redis is never the only copy of a business fact. Budget spend in Redis is a cach
 - API keys are shown once and stored as an HMAC-SHA256 hash with a server pepper
   ([ADR-0007](adr/0007-api-key-format-and-hashing.md)).
 - Provider credentials come from environment or secret files and never leave the backend.
-- Prompt and response bodies are not stored by default. Logging is set per project: `none`,
-  `metadata`, or `full`, with retention.
+- Request metadata (model, tokens, cost, latency, status, routing decision) is always stored.
+  Prompt and response bodies are not, unless payload logging is enabled per organization or
+  project; stored bodies are redacted, truncated and expire (default 30 days). Request and
+  audit retention are configurable per organization. See [SECURITY.md](SECURITY.md).
 - Structured-log processors redact `Authorization`, `x-api-key`, provider keys and password fields.
+- Tenant isolation is enforced in services and, on tenant-scoped paths, by Postgres row-level
+  security ([ADR-0010](adr/0010-tenant-isolation.md)).
 - RBAC roles are `owner`, `admin`, `developer` and `viewer` per organization, plus a platform-admin
   flag for global configuration such as providers, models and pricing.
 
 ### 6.4 Observability
 
 - OpenTelemetry traces cover the FastAPI, HTTPX, SQLAlchemy and Redis instrumentation, plus custom
-  spans: `gateway.request`, `routing.decide`, `cache.lookup`, `limits.check`, `provider.attempt`.
+  spans: `modelmesh.route`, `modelmesh.rate_limit`, `modelmesh.cache.lookup`,
+  `modelmesh.budget.open`, `modelmesh.provider.attempt`, and `modelmesh.job` in the worker. See
+  [OBSERVABILITY.md](OBSERVABILITY.md).
 - Span attributes carry ids, model, provider, token counts and status. They never carry prompt text.
 - Prometheus metrics come from `prometheus_client` on `/metrics`. Logs are structlog JSON with
   `request_id`, `trace_id` and `span_id`.
@@ -253,8 +259,12 @@ The development target is Docker Compose with these services:
 - `redis`
 - `api`
 - `worker`
-- `frontend` (Nginx serving the SPA and proxying the API)
-- optional `observability` profile: OTel collector, Jaeger, Prometheus, Grafana
+- `dashboard` (Nginx serving the SPA and proxying the API)
+- `migrate` (one-shot: migrations and catalog sync)
+- optional `observability` profile: Jaeger (receives OTLP directly) and Prometheus with alert
+  rules. No collector or Grafana is shipped.
+
+See [DEPLOYMENT.md](DEPLOYMENT.md).
 
 Production-like deployment is documented, not automated. The spec requires asking before any
 external deployment.
@@ -262,10 +272,13 @@ external deployment.
 ## 8. Scale assumptions (design targets, not measurements)
 
 - A single gateway replica should add low single-digit milliseconds of overhead at p50 for cache
-  misses, excluding provider latency. This will be **measured** against the mock provider in Phase 9.
-  No number is claimed until then.
-- Hot-path writes per request: one Redis Lua call for limits and budget reserve, one for
-  settle/release, and one Postgres transaction for request, attempts and usage.
+  misses, excluding provider latency. **Measured in Phase 9** with the mock provider: 1 ms p50
+  server-recorded at one client on a laptop, growing with queueing once one process saturates
+  (about 110–120 req/s). See [BENCHMARKS.md](BENCHMARKS.md).
+- Hot-path writes per request: one Postgres transaction for request, attempts and usage. The
+  design aimed for two Redis calls; the implementation makes about 8 Redis round trips per
+  request (auth cache, rate limits, concurrency slot, budget reserve and settle, breaker and
+  router stats). Consolidating them is on the [roadmap](ROADMAP.md).
 - The `requests` and `usage_records` tables are designed for monthly range partitioning. It is not
   enabled initially (see DATABASE_DESIGN §6).
 
@@ -281,10 +294,10 @@ external deployment.
 | 6 | No authoritative pricing source | Pricing comes from a seed file with `as_of` and `source_url` per entry, editable by admins and versioned. Operators must verify prices. The docs never claim they are current. |
 | 7 | Platform keys vs bring-your-own-key | Platform credentials from env first. Per-org BYOK with AES-GCM envelope encryption is planned. |
 | 8 | A/B "evaluation criteria" need a quality signal for live traffic | Operational metrics (latency, cost, error rate), plus `POST /v1/feedback` scores tied to `request_id`, plus links to offline eval runs. |
-| 9 | Retention defaults | Payload logging is off by default (`metadata` mode). When enabled, payloads are kept for 30 days by default. The audit log is kept for 365 days. |
+| 9 | Retention defaults | Payload logging is off by default (metadata only). When enabled, payloads are kept for 30 days by default (1–365). Request and audit-log retention are off unless an organization sets them (minimums 31 and 90 days), because silently deleting billing and audit history is the riskier default. *(Phase 0 proposed a 365-day audit default; changed in Phase 9.)* |
 | 10 | Currency | USD only. A `currency` column exists so other currencies can be added later. |
 | 11 | Usage for streams or providers that don't report it | Estimated with a tokenizer and stored with `usage_source = 'estimated'`. |
 | 12 | Gemini: AI Studio or Vertex AI | The AI Studio (Generative Language) API with an API key first. Vertex is planned. |
 | 13 | Budget behavior when Redis is down | Fail-closed for hard budgets (configurable). See §6.2. |
 | 14 | "Max latency" routing without historical data | The constraint is reported as *unverifiable* in the route explanation. Policy chooses whether such candidates are admitted (default: admit, ranked last). |
-| 15 | Quality-aware routing | Only enabled when a policy names an evaluation run or benchmark that produced scores for the candidate models. Otherwise the strategy refuses to run and says why. |
+| 15 | Quality-aware routing | Only enabled when a policy names an evaluation run or benchmark that produced scores for the candidate models. Otherwise the strategy refuses to run and says why. *(Not implemented; see ROADMAP.)* |

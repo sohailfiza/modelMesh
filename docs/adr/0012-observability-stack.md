@@ -14,8 +14,15 @@ structured logs, with no prompt content leaking into telemetry.
   metrics are not used, which avoids two metric pipelines.
 - **Logs:** structlog JSON with `request_id`, `trace_id` and `span_id` processors, plus a
   redaction processor.
-- **Span hygiene:** HTTPX instrumentation hooks strip request and response bodies and auth headers.
-  Prompt text is never set as a span attribute.
+- **Span hygiene:** HTTP server and client instrumentation does not capture headers or bodies;
+  Redis command arguments are replaced with `?`; SQL spans carry statements without parameters.
+  Prompt text, `end_user` and request metadata are never set as span attributes, and errors
+  record the exception type, not its message. A test asserts that a canary prompt and API key
+  appear in no exported span.
+
+**Amendment (Phase 9):** SQLAlchemy is instrumented per engine with `EngineTracer`, because the
+global instrumentor only instruments the first engine. No collector or Grafana is shipped; the
+Compose `observability` profile runs Jaeger and Prometheus with alert rules.
 
 ## Consequences
 - **+** Works with Jaeger, Tempo, Honeycomb, Datadog and others through OTLP. Grafana dashboards

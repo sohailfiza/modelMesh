@@ -7,7 +7,6 @@ import sys
 from collections.abc import MutableMapping
 from typing import Any
 
-import orjson
 import structlog
 from opentelemetry import trace
 
@@ -24,10 +23,6 @@ def _add_trace_context(
     return event_dict
 
 
-def _orjson_dumps(obj: Any, default: Any) -> str:
-    return orjson.dumps(obj, default=default).decode()
-
-
 def configure_logging(level: str = "INFO", *, json_output: bool = True) -> None:
     shared: list[Any] = [
         structlog.contextvars.merge_contextvars,
@@ -40,7 +35,7 @@ def configure_logging(level: str = "INFO", *, json_output: bool = True) -> None:
         redact_event,
     ]
     renderer: Any = (
-        structlog.processors.JSONRenderer(serializer=_orjson_dumps)
+        structlog.processors.JSONRenderer()  # stdlib json; see SECURITY.md (orjson)
         if json_output
         else structlog.dev.ConsoleRenderer()
     )

@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     database_echo: bool = False
     # Row-level security for tenant-scoped sessions (needs migration 0008 and the role grant).
     database_tenant_rls: bool = True
+    # Write gateway request logs after the response is sent (see RequestLogWriter). Off by
+    # default: measured, it saves ~3 ms at low load but costs ~10% throughput at saturation, and
+    # a synchronous write means a response is only sent once its usage row is committed.
+    request_log_background: bool = False
+    # Keep below DATABASE_POOL_SIZE so background writes never starve request handling.
+    request_log_max_pending: int = Field(default=8, ge=1)
 
     # --- Redis ----------------------------------------------------------------------------
     redis_url: str = "redis://localhost:6380/0"  # docker compose publishes Redis on 6380
@@ -60,6 +66,10 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024)
     trust_proxy_headers: bool = False
+    # Reverse proxies in front of the API that each append to X-Forwarded-For (nginx = 1). The
+    # client address is the entry that many places from the right; entries further left are
+    # client-supplied and never trusted.
+    trusted_proxy_hops: int = Field(default=1, ge=1, le=10)
 
     # --- Providers ------------------------------------------------------------------------
     # A provider is enabled only when its API key is set. Keys never leave the backend.

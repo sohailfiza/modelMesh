@@ -47,7 +47,7 @@
 | 422 | `invalid_request_error` | `validation_error` (details in `param`; includes unknown parameters such as `tools`), `idempotency_key_reused` |
 | 429 | `rate_limit_error` | `rpm_exceeded`, `tpm_exceeded`, `concurrency_exceeded`, `daily_tokens_exceeded`, `monthly_tokens_exceeded`, `provider_rate_limited` |
 | 502 | `provider_error` | `all_candidates_failed`, `provider_invalid_response`, `provider_auth_failed`, `provider_quota_exceeded`, `provider_model_not_found` |
-| 503 | `service_unavailable` | `no_eligible_model`, `idempotency_unavailable`, `budget_unavailable`, `dependency_unavailable` |
+| 503 | `service_unavailable` | `no_eligible_model`, `idempotency_unavailable`, `budget_unavailable`, `dependency_unavailable`, `database_unavailable` (Postgres unreachable; `Retry-After: 5`; no connection details in the body) |
 | 504 | `upstream_timeout` | `provider_timeout`, `deadline_exceeded` |
 
 Every 429 and some 503 responses include a `Retry-After` header. Provider error bodies are never
@@ -251,7 +251,7 @@ least one of `score` and `label`. The comment is at most 2,048 characters.
 | Endpoint | Behavior |
 |---|---|
 | `GET /health` | Liveness. Returns `{"status":"ok"}` and touches no dependencies. |
-| `GET /ready` | Checks Postgres (`SELECT 1`), Redis (`PING`), migrations at head, and the provider registry. Returns 200 `{"status":"ready","checks":{...}}` or 503 with the failing checks. The `degraded` state (Redis down, gateway still serving) returns 200 with `"status":"degraded"`. |
+| `GET /ready` | Checks Postgres (`SELECT 1`), Redis (`PING`), migrations at head, that the `modelmesh_tenant` RLS role can be assumed (`checks.tenant_rls`: `ok`, `error` or `disabled`; `error` makes the response 503), and the provider registry. Returns 200 `{"status":"ready","checks":{...}}` or 503 with the failing checks. The `degraded` state (Redis down, gateway still serving) returns 200 with `"status":"degraded"`. |
 | `GET /metrics` | Prometheus exposition format. |
 
 ## 5. Admin API (`/admin/v1`)
@@ -358,8 +358,13 @@ Status: requests list and detail and the four analytics endpoints are implemente
 `cache_hit_rate` is `(exact + semantic hits) / (hits + misses)` over requests that were eligible
 for the cache; it is `null` when there were none. Bypassed requests (cache unavailable) are not
 counted. Latency and cost figures include cache hits, as clients saw them. `cache/purge` is
-implemented (Phase 5, audited as `cache.purge`). The request detail has no payload yet (opt-in
-payload logging is Phase 9).
+implemented (Phase 5, audited as `cache.purge`).
+
+Request detail (Phase 9) adds `payload_stored` (true when an unexpired payload exists, for every
+role) and, for developers and above, `payload: {request, response, expires_at}`. Expired payloads
+are hidden immediately, before the hourly retention job deletes them.
+Viewers get `payload: null` even when one is stored. Stored bodies are already redacted and
+truncated; `response` is `{"status": ...}` for failed requests without content.
 
 `system/health` and `audit-logs` are implemented (Phase 8).
 
@@ -379,6 +384,17 @@ Organization and project `settings.cache` (`mode`, `ttl_s`, `semantic_threshold`
 `semantic_max_temperature`, `exact_allow_sampling`) are validated on write; an invalid value is
 `400` with `param: "settings.cache"`. Organization settings also accept `budget_fail_open`
 (boolean).
+
+Phase 9 settings (organization; `payload_logging` also on projects, where it overrides the
+organization):
+
+| Key | Shape | Validation |
+|---|---|---|
+| `payload_logging` | `{"enabled": bool, "retention_days": int}` | `retention_days` 1–365 (default 30); unknown keys rejected |
+| `retention_days` | int or `null` | 31–3650; `null`/absent keeps requests indefinitely |
+| `audit_retention_days` | int or `null` | 90–3650; `null`/absent keeps audit entries indefinitely |
+
+Invalid values return `400` with `param` naming the setting.
 
 ### Prompts (implemented, Phase 7)
 

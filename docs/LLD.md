@@ -924,7 +924,7 @@ the dedupe index, ensures at most one runs per interval:
 | `budget.reconcile` | 5 min (`BUDGET_RECONCILE_INTERVAL_S`) |
 | `cache.purge_expired` | 10 min (`CACHE_PURGE_INTERVAL_S`) |
 | `experiments.complete_expired` | 60 s (`EXPERIMENT_EXPIRY_INTERVAL_S`) |
-| `retention.purge` | planned (Phase 9) |
+| `retention.purge` | 1 h (`RETENTION_PURGE_INTERVAL_S`) |
 
 ## 14. Security details
 

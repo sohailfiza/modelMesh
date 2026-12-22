@@ -5,10 +5,10 @@ Pure ASGI (instead of ``BaseHTTPMiddleware``) keeps streaming responses unbuffer
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
-import orjson
 import structlog
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -47,15 +47,23 @@ def route_template(scope: Scope) -> str:
 class RequestContextMiddleware:
     """Assigns request ids, binds log context, records metrics and an access log line."""
 
-    def __init__(self, app: ASGIApp, *, trust_proxy_headers: bool = False) -> None:
+    def __init__(
+        self, app: ASGIApp, *, trust_proxy_headers: bool = False, trusted_proxy_hops: int = 1
+    ) -> None:
         self.app = app
         self.trust_proxy_headers = trust_proxy_headers
+        self.trusted_proxy_hops = trusted_proxy_hops
 
     def _client_ip(self, scope: Scope) -> str | None:
+        """The peer address, or with ``trust_proxy_headers`` the X-Forwarded-For entry appended
+        by the outermost trusted proxy. Each proxy appends the address it received the request
+        from, so entries to the left of that one were supplied by the client and can be forged
+        (using them would let a client pick its own IP for login throttling and audit logs)."""
         if self.trust_proxy_headers:
             forwarded = _header(scope, b"x-forwarded-for")
-            if forwarded:
-                return forwarded.split(",")[0].strip()
+            hops = [h.strip() for h in forwarded.split(",") if h.strip()] if forwarded else []
+            if len(hops) >= self.trusted_proxy_hops:
+                return hops[-self.trusted_proxy_hops][:64]
         client = scope.get("client")
         return client[0] if client else None
 
@@ -121,7 +129,7 @@ class BodySizeLimitMiddleware:
 
     async def _reject(self, scope: Scope, send: Send) -> None:
         state = scope.get("state", {})
-        body = orjson.dumps(
+        body = json.dumps(
             {
                 "error": {
                     "message": f"Request body exceeds {self.max_bytes} bytes.",
@@ -131,7 +139,7 @@ class BodySizeLimitMiddleware:
                     "request_id": state.get("request_id"),
                 }
             }
-        )
+        ).encode()
         await send(
             {
                 "type": "http.response.start",

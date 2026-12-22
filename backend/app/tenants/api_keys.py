@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
-import orjson
 from redis.exceptions import RedisError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -250,7 +250,7 @@ class ApiKeyAuthenticator:
         except RedisError:
             DEPENDENCY_ERRORS.labels("redis", "auth_cache_get").inc()
             return None
-        return _CachedKey(**orjson.loads(raw)) if raw else None
+        return _CachedKey(**json.loads(raw)) if raw else None
 
     async def _cache_set(self, cache_key: str, value: _CachedKey) -> None:
         if self.settings.api_key_auth_cache_ttl_s == 0:
@@ -258,7 +258,7 @@ class ApiKeyAuthenticator:
         try:
             await self.redis.client.set(
                 cache_key,
-                orjson.dumps(value),  # orjson serializes dataclasses natively
+                json.dumps(asdict(value)),
                 ex=self.settings.api_key_auth_cache_ttl_s,
             )
         except RedisError:

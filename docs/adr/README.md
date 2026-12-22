@@ -14,6 +14,6 @@ Accepted, Superseded. All ADRs below were **accepted** at the Phase 0 architectu
 | [0007](0007-api-key-format-and-hashing.md) | API key format and HMAC-SHA256 hashing |
 | [0008](0008-postgres-job-queue.md) | Postgres `SKIP LOCKED` job queue for background work |
 | [0009](0009-semantic-cache.md) | Semantic cache: pgvector + local embeddings, final-turn matching |
-| [0010](0010-tenant-isolation.md) | Application-level tenant scoping; RLS deferred |
+| [0010](0010-tenant-isolation.md) | Application-level tenant scoping, with Postgres RLS as defense in depth (amended Phase 9) |
 | [0011](0011-logic-free-prompt-templates.md) | Logic-free prompt templates |
 | [0012](0012-observability-stack.md) | OTel traces, prometheus_client metrics, structlog JSON logs |

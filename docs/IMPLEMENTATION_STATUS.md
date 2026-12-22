@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 8)_
+_Last updated: 2026-12-22 (end of Phase 9)_
 
 Legend:
 - ✅ implemented and tested
@@ -21,7 +21,7 @@ Legend:
 | 6: Evaluation engine and job queue | ✅ (details below) |
 | 7: Experiments and prompt management | ✅ (details below) |
 | 8: Dashboard | ✅ (details below) |
-| 9: Production readiness | next |
+| 9: Production readiness | ✅ (details below; CI never run on GitHub) |
 
 ## Phase 1: Backend foundation
 
@@ -34,8 +34,8 @@ Legend:
 | `/health`, `/ready`, `/metrics` | ✅ | Ready checks the DB, the migration head and Redis. Redis down → `degraded` (200); DB down → 503 |
 | Structured JSON logging | ✅ | structlog; includes `request_id`, `trace_id` and `span_id`; secret redaction by key and by value pattern |
 | Request IDs, body-size limit | ✅ | Pure-ASGI middleware. A client `X-Request-ID` is echoed only if it is safe. |
-| OpenTelemetry (basic) | 🟡 | A tracer provider and FastAPI instrumentation are installed. OTLP export happens only if an endpoint is configured. DB, Redis and HTTPX spans come in Phase 9. Export to a real collector has **not** been tested. |
-| Prometheus metrics (basic) | 🟡 | HTTP request count and latency by route template, auth failures, dependency errors. Domain metrics come in later phases. |
+| OpenTelemetry (basic) | ✅ | Phase 1 installed the tracer provider and FastAPI instrumentation; completed in Phase 9 (see below). |
+| Prometheus metrics (basic) | ✅ | HTTP request count and latency by route template, auth failures, dependency errors; domain metrics added in Phases 3–9. |
 | Admin auth | ✅ | argon2id passwords, 15 min HS256 access JWT, rotating refresh tokens (httpOnly SameSite=Strict cookie) with reuse detection that revokes the family, login throttling, password change that revokes sessions |
 | Users | ✅ | Platform-admin user creation; signup off by default (`ALLOW_SIGNUP`); CLI `create-admin` |
 | Organizations, memberships, RBAC | ✅ | Roles: owner, admin, developer, viewer. Last-owner protection. Only owners manage the owner role. Soft delete. |
@@ -46,7 +46,7 @@ Legend:
 | Tenant isolation | ✅ | Repository scoping. 21 cross-tenant request cases return 404. Metadata test on `organization_id`. |
 | Docker image + Compose | ✅ | Non-root image; `migrate` one-shot service; Postgres (pgvector) and Redis. Verified locally: `docker compose up --wait`, `/ready`, admin bootstrap, login. |
 | CI (GitHub Actions) | 🟡 | Lint, mypy, tests with Postgres and Redis services, image build. Validated with actionlint but **never run on GitHub**, because the repo is local only. |
-| Postgres RLS | ⏳ | Phase 9 (ADR-0010) |
+| Postgres RLS | ✅ | Implemented in Phase 9 (ADR-0010) |
 
 ### Verification (local, 2026-12-22)
 
@@ -307,7 +307,7 @@ Design and behavior: [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md), [LLD §12–1
 | LLM-as-a-judge | ✅ | Rubric with 1–5 anchors, JSON verdict, injection-escaped prompt `judge-v1`, rubric hash, judge model, provider and cost stored per result; limitation flags for self-preference, no reference and parse failures. |
 | Statistics and report | ✅ | numpy: bootstrap CIs, Wilson interval, exact McNemar, paired bootstrap; `insufficient_data` under 30 pairs; no multiple-comparison correction (flagged). |
 | Job queue and worker | ✅ | Postgres `SKIP LOCKED`, leases with heartbeat, retries with backoff, `max_attempts`, dedupe of active jobs, graceful shutdown, metrics on port 9101. |
-| Recurring maintenance | ✅ | `budget.reap`, `budget.reconcile`, `cache.purge_expired` as recurring jobs. `retention.purge` ⏳ (Phase 9). |
+| Recurring maintenance | ✅ | `budget.reap`, `budget.reconcile`, `cache.purge_expired` as recurring jobs. `retention.purge` ✅ (Phase 9). |
 | Quality-based routing from eval scores | ⏳ | Eval data now exists; wiring it into routing is not done. |
 
 ### Verification (local, 2026-12-22)
@@ -492,6 +492,96 @@ Vite 8, Tailwind CSS 4, Recharts 3, TanStack Query, React Router 7).
   those requests used the provider default temperature, and sampled outputs are deliberately not
   cached (LLD §7). Repeated `temperature: 0` requests then showed 44 exact hits of 50 lookups.
 
+## Phase 9: Production readiness
+
+Docs: [OBSERVABILITY.md](OBSERVABILITY.md), [SECURITY.md](SECURITY.md), [TESTING.md](TESTING.md),
+[BENCHMARKS.md](BENCHMARKS.md), [DEPLOYMENT.md](DEPLOYMENT.md),
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md), [ROADMAP.md](ROADMAP.md), [PRD.md](PRD.md),
+[SRS.md](SRS.md), [RESUME_PROJECT.md](RESUME_PROJECT.md).
+
+| Item | Status | Notes |
+|---|---|---|
+| Tracing: database, Redis, provider HTTP, custom gateway spans, worker jobs | ✅ | `EngineTracer` per engine; Redis args sanitized; no headers or bodies; spans `modelmesh.route`, `.rate_limit`, `.cache.lookup`, `.budget.open`, `.provider.attempt`, `.job` |
+| Span privacy | ✅ | Test: a canary prompt and API key appear in no exported span |
+| Trace sampling | ✅ | Standard `OTEL_TRACES_SAMPLER(_ARG)`, passed through Compose |
+| Prometheus alert rules | ✅ | 8 rules in `infra/prometheus/alerts.yml`; thresholds untuned |
+| Compose `observability` profile | ✅ | Jaeger 2.23 and Prometheus 3.17; no collector, Grafana or Alertmanager |
+| Postgres row-level security | ✅ | Migration `0008`; 25 tenant tables plus shared-table policies; transaction-local role and org setting; `/ready` checks the role. Worker and platform-admin paths not scoped (ADR-0010) |
+| Opt-in payload logging | ✅ | Per org or project; redacted, truncated, expiring; developer role to read; expired payloads hidden before purge |
+| Retention purge | ✅ | Hourly worker job: payloads by expiry, requests and audit logs per org settings (off unless set); audited and metered |
+| Database outage handling | ✅ | Structured `503 database_unavailable` with `Retry-After`; failed request-log writes counted, response still served |
+| Background request-log mode | ✅ (opt-in, off) | Measured: lower c=1 latency, lower throughput under load; kept off |
+| Benchmarks | ✅ | `benchmarks/gateway_bench.py`, `benchmarks/analytics_bench.py`; results in BENCHMARKS.md |
+| Security review | ✅ | See below |
+| Dependency audit | ✅ | `pip-audit`: 8 `orjson` advisories without a fix → `orjson` removed; 1 `pillow` advisory (via `fastembed`, image decoding not used, no fix released) accepted and documented. `npm audit`: 0 |
+| CI | 🟡 | Workflow updated; never run on GitHub |
+| Redis dead-letter buffer for request-log writes | ⏳ | Designed in Phase 0, not implemented; rows are lost on write failure (documented, alerted) |
+
+### Security review findings (fixed)
+
+- **Client IP spoofing.** uvicorn ran with `--forwarded-allow-ips "*"`, which takes the
+  left-most (client-supplied) `X-Forwarded-For` entry, and the application's own fallback did
+  the same. A client could rotate its apparent IP to bypass the per-(email, IP) login throttle
+  and forge audit-log IPs. uvicorn now runs with `--no-proxy-headers`; with
+  `TRUST_PROXY_HEADERS=true` the application uses the entry `TRUSTED_PROXY_HOPS` from the right.
+  Unit tests fail against the old logic.
+- **Vulnerable dependency.** `orjson` 3.13.0 (latest) has 8 advisories, including out-of-bounds
+  writes in `dumps`, which was used on log records containing client strings. Replaced by the
+  standard library in its three uses.
+- **Expired payloads readable until purge.** Up to an hour after expiry; now filtered.
+- **CI type check would fail on a clean install** because `fastembed` (optional extra) was not
+  installed; a mypy override for the optional module fixes it.
+
+### Verification (local, 2026-12-22)
+
+- Backend: `pytest` **566 passed** (348 unit, 218 integration; 11 opt-in deselected) in 107 s
+  against the Compose Postgres 16 and Redis 7.4. `ruff check`, `ruff format --check` and
+  `mypy --strict` (216 files): clean. `mypy` also passes without the optional `semantic` extra
+  installed, as in CI.
+- New tests this phase include: connected traces with database and Redis spans and no prompt
+  text or key in any span (4); payload logging, redaction, role gating, expiry and retention (9);
+  row-level security (5); database outage and request-log failure handling (3); client-IP
+  handling (7).
+- Mutation checks: adding `end_user` to span attributes broke the privacy test; turning RLS off
+  made the control query leak; reverting the client-IP fix failed 3 of the 7 new tests.
+- Dashboard: `tsc`, `oxlint` and **29 Vitest tests** pass. One run of twelve had a single
+  failure in `pages.test.tsx` that did not recur in 11 further runs, including 3 under CPU load;
+  it is not diagnosed (most likely a timing-sensitive wait).
+- Docker Compose (images rebuilt): all services healthy; `/ready` reports database,
+  migrations, `tenant_rls`, Redis, providers and semantic cache `ok`; `orjson` absent from the
+  image; uvicorn runs with `--no-proxy-headers`. A login through nginx with a forged
+  `X-Forwarded-For: 6.6.6.6` was attributed to the nginx container address. The
+  `X-ModelMesh-Request-ID` header, the response body `request_id` and the request-log row id were
+  identical; a client `X-Request-ID` was echoed and stored. A revoked key was rejected at once
+  (`401 api_key_revoked`).
+- Tracing against Jaeger 2.23 and scraping by Prometheus 3.17 with all 8 rules loaded were
+  checked earlier in the phase.
+- Benchmarks: see [Verified benchmarks](#verified-benchmarks).
+- **Not verified:** CI on GitHub, live provider APIs, Alertmanager delivery, multiple API
+  replicas, any deployment beyond one laptop.
+- During this phase Docker Desktop's engine stopped once mid-run; the integration tests then
+  hung on connection timeouts until it was restarted (now in TROUBLESHOOTING.md).
+
+### Deviations from the Phase 0 design
+
+| Design said | Implemented | Why |
+|---|---|---|
+| Postgres outage: request records to a Redis dead-letter stream, replayed by the worker | Write failures counted and alerted; row lost | Not built in time; on the roadmap |
+| Payload logging modes `none`, `metadata`, `full` per project | Metadata always; bodies opt-in (`payload_logging.enabled`) per org or project | Same effect with one switch |
+| Audit log kept 365 days, requests 400 days by default | Kept indefinitely unless the organization sets retention | Silent deletion of billing and audit history is the riskier default |
+| Compose observability: OTel collector, Jaeger, Prometheus, Grafana | Jaeger (direct OTLP) and Prometheus | Fewer moving parts for local use |
+| Two Redis calls per request | About 8 round trips | Consolidation on the roadmap; measured at ~15 % of API CPU |
+
+### Problems found and fixed during Phase 9
+
+- The global SQLAlchemy instrumentor instruments only the first engine it sees; switched to one
+  `EngineTracer` per engine.
+- Jaeger v2 has no `/api/traces`; checks use `/api/v3/traces`.
+- A first background-logging A/B test was invalid because the variable was not passed into the
+  container; Compose now passes it, and the test was repeated.
+- Profiling under `uv run` attached to the wrong process; profiles were taken against the
+  uvicorn process directly.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -514,11 +604,22 @@ Vite 8, Tailwind CSS 4, Recharts 3, TanStack Query, React Router 7).
 | Postgres job queue + worker (ADR-0008) | ✅ | 6 |
 | Experiments, prompt management, feedback (5.9, 5.10) | ✅ | 7 |
 | Dashboard (7) | ✅ | 8 |
-| Full OpenTelemetry, metrics, load and failure tests (9, 10) | 📐 | 9 |
-| Postgres RLS | ⏳ | 9 |
+| Full OpenTelemetry, metrics, alert rules, load and failure tests (9, 10) | ✅ | 9 |
+| Postgres RLS | ✅ | 9 |
+| Opt-in payload logging and retention (8) | ✅ | 9 |
+| CI on GitHub | 🟡 (written, never run) | — |
 | BYOK credentials, `/v1/embeddings`, extra providers | ⏳ | post-v1 |
 
 ## Verified benchmarks
 
-None yet. Benchmarks are produced in Phase 9 with reproducible scripts. Nothing goes here until it
-has been measured.
+One laptop (i5-11400H, 8 GB, WSL2, Docker Desktop), one API process, mock providers, client on the
+same host, 2026-12-22. Full method and caveats: [BENCHMARKS.md](BENCHMARKS.md).
+
+| Measurement | Result |
+|---|---|
+| Gateway overhead, 1 client | client p50 10.0 ms, p95 15.1 ms; server-recorded overhead p50 1 ms |
+| Throughput, one process | 88 req/s (1 client), 122 req/s (16), 109 req/s (64) |
+| Streaming TTFT, 32 clients, provider first token at 300 ms | p50 317 ms, p95 444 ms |
+| Rate-limit accuracy, 100 RPM, 300-request burst | exactly 100 admitted, 200 rejected |
+| Concurrency limit 5, 40 slow requests | 10 admitted, 30 rejected, peak 5 in flight |
+| Analytics, 1M rows (166k in the window) | overview 244 ms median; request-log page 2.2 ms |

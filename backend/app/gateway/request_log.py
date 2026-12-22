@@ -9,11 +9,13 @@ already produced (and possibly billed) the answer by the time we write.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -95,89 +97,102 @@ class RequestLogEntry:
 
 
 class RequestLogWriter:
-    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+    """Writes request rows. Inserts use SQLAlchemy's bulk ORM ``insert()`` (no unit-of-work
+    bookkeeping) in one transaction.
+
+    With ``background=True`` (opt-in, ``REQUEST_LOG_BACKGROUND``; gateway traffic only),
+    ``submit`` schedules the write and returns, so the client's response does not wait on the
+    Postgres commit. Up to ``max_pending`` writes may be in flight (keep it below the pool size);
+    beyond that ``submit`` writes inline, so an overloaded gateway slows down instead of queueing
+    writes that would starve request handling of database connections. ``drain`` waits for
+    in-flight writes and is called at shutdown.
+
+    The trade-off: a crash between the response and the commit loses that request's row (and
+    its usage record), as a failed synchronous write would; budgets were already settled in
+    Redis and reconcile from usage records.
+    """
+
+    def __init__(
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        *,
+        background: bool = False,
+        max_pending: int = 8,
+    ) -> None:
         self._sessionmaker = sessionmaker
+        self._background = background
+        self._max_pending = max_pending
+        self._pending: set[asyncio.Task[bool]] = set()
+
+    async def submit(self, e: RequestLogEntry) -> None:
+        if not self._background or e.source != "gateway" or len(self._pending) >= self._max_pending:
+            await self.write(e)
+            return
+        task = asyncio.create_task(self.write(e), name=f"request-log-{e.id}")
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def drain(self, timeout_s: float = 10.0) -> None:
+        if self._pending:
+            await asyncio.wait(set(self._pending), timeout=timeout_s)
+
+    @property
+    def pending(self) -> int:
+        return len(self._pending)
 
     async def write(self, e: RequestLogEntry) -> bool:
         try:
             async with tenant_session(self._sessionmaker, e.organization_id) as session:
-                session.add(
-                    RequestLog(
-                        id=e.id,
-                        client_request_id=e.client_request_id,
-                        organization_id=e.organization_id,
-                        project_id=e.project_id,
-                        api_key_id=e.api_key_id,
-                        end_user=e.end_user,
-                        source=e.source,
-                        endpoint=e.endpoint,
-                        requested_model=e.requested_model,
-                        routing_policy_id=e.routing_policy_id,
-                        prompt_version_id=e.prompt_version_id,
-                        final_provider=e.final_provider,
-                        final_model_id=e.final_model_id,
-                        status=e.status,
-                        http_status=e.http_status,
-                        error_type=e.error_type,
-                        error_code=e.error_code,
-                        stream=e.stream,
-                        attempt_count=sum(a.outcome in ("success", "error") for a in e.attempts),
-                        fallback_used=e.fallback_used,
-                        latency_ms=e.latency_ms,
-                        ttft_ms=e.ttft_ms,
-                        gateway_overhead_ms=e.gateway_overhead_ms,
-                        input_tokens=e.input_tokens,
-                        output_tokens=e.output_tokens,
-                        cached_input_tokens=e.cached_input_tokens,
-                        usage_source=e.usage_source,
-                        cost_usd=e.cost_usd,
-                        cache_result=e.cache_result,
-                        cache_similarity=e.cache_similarity,
-                        routing_decision=e.routing_decision,
-                        metadata_=e.metadata,
-                    )
-                )
-                await session.flush()  # parent row before attempts (no ORM relationship)
+                await session.execute(insert(RequestLog), [self._request_row(e)])
                 if e.assignment is not None:
-                    session.add(
-                        ExperimentAssignment(
-                            request_id=e.id,
-                            organization_id=e.organization_id,
-                            experiment_id=e.assignment.experiment_id,
-                            variant_id=e.assignment.variant.id,
-                            unit_id=e.assignment.unit_id[:256],
-                            bucket=e.assignment.bucket,
-                        )
+                    await session.execute(
+                        insert(ExperimentAssignment),
+                        [
+                            {
+                                "request_id": e.id,
+                                "organization_id": e.organization_id,
+                                "experiment_id": e.assignment.experiment_id,
+                                "variant_id": e.assignment.variant.id,
+                                "unit_id": e.assignment.unit_id[:256],
+                                "bucket": e.assignment.bucket,
+                            }
+                        ],
                     )
-                session.add_all(
-                    RequestAttempt(
-                        id=a.id,
-                        request_id=e.id,
-                        organization_id=e.organization_id,
-                        attempt_no=a.attempt_no,
-                        provider=a.candidate.model.provider,
-                        model_id=a.candidate.model.id,
-                        outcome=a.outcome,
-                        error_kind=a.error_kind,
-                        http_status=a.http_status,
-                        latency_ms=a.latency_ms,
-                        retry_delay_ms=a.retry_delay_ms,
-                        possibly_billed=a.possibly_billed,
-                        started_at=a.started_at,
+                if e.attempts:
+                    await session.execute(
+                        insert(RequestAttempt),
+                        [
+                            {
+                                "id": a.id,
+                                "request_id": e.id,
+                                "organization_id": e.organization_id,
+                                "attempt_no": a.attempt_no,
+                                "provider": a.candidate.model.provider,
+                                "model_id": a.candidate.model.id,
+                                "outcome": a.outcome,
+                                "error_kind": a.error_kind,
+                                "http_status": a.http_status,
+                                "latency_ms": a.latency_ms,
+                                "retry_delay_ms": a.retry_delay_ms,
+                                "possibly_billed": a.possibly_billed,
+                                "started_at": a.started_at,
+                            }
+                            for a in e.attempts
+                        ],
                     )
-                    for a in e.attempts
-                )
-                await session.flush()  # attempts before usage rows that reference them
                 await self._add_usage_and_budget(session, e)
                 if e.payload is not None:
-                    session.add(
-                        RequestPayload(
-                            request_id=e.id,
-                            organization_id=e.organization_id,
-                            request_body=e.payload.request_body,
-                            response_body=e.payload.response_body,
-                            expires_at=e.payload.expires_at,
-                        )
+                    await session.execute(
+                        insert(RequestPayload),
+                        [
+                            {
+                                "request_id": e.id,
+                                "organization_id": e.organization_id,
+                                "request_body": e.payload.request_body,
+                                "response_body": e.payload.response_body,
+                                "expires_at": e.payload.expires_at,
+                            }
+                        ],
                     )
                 await session.commit()
             return True
@@ -187,27 +202,68 @@ class RequestLogWriter:
             return False
 
     @staticmethod
+    def _request_row(e: RequestLogEntry) -> dict[str, Any]:
+        return {
+            "id": e.id,
+            "client_request_id": e.client_request_id,
+            "organization_id": e.organization_id,
+            "project_id": e.project_id,
+            "api_key_id": e.api_key_id,
+            "end_user": e.end_user,
+            "source": e.source,
+            "endpoint": e.endpoint,
+            "requested_model": e.requested_model,
+            "routing_policy_id": e.routing_policy_id,
+            "prompt_version_id": e.prompt_version_id,
+            "final_provider": e.final_provider,
+            "final_model_id": e.final_model_id,
+            "status": e.status,
+            "http_status": e.http_status,
+            "error_type": e.error_type,
+            "error_code": e.error_code,
+            "stream": e.stream,
+            "attempt_count": sum(a.outcome in ("success", "error") for a in e.attempts),
+            "fallback_used": e.fallback_used,
+            "latency_ms": e.latency_ms,
+            "ttft_ms": e.ttft_ms,
+            "gateway_overhead_ms": e.gateway_overhead_ms,
+            "input_tokens": e.input_tokens,
+            "output_tokens": e.output_tokens,
+            "cached_input_tokens": e.cached_input_tokens,
+            "usage_source": e.usage_source,
+            "cost_usd": e.cost_usd,
+            "cache_result": e.cache_result,
+            "cache_similarity": e.cache_similarity,
+            "routing_decision": e.routing_decision,
+            "metadata_": e.metadata,
+        }
+
+    @staticmethod
     async def _add_usage_and_budget(session: AsyncSession, e: RequestLogEntry) -> None:
-        session.add_all(
-            UsageRecord(
-                request_id=e.id,
-                attempt_id=u.attempt_id,
-                organization_id=e.organization_id,
-                project_id=e.project_id,
-                api_key_id=e.api_key_id,
-                source=e.source,
-                provider=u.provider,
-                model_id=u.model_id,
-                input_tokens=u.input_tokens,
-                output_tokens=u.output_tokens,
-                cached_input_tokens=u.cached_input_tokens,
-                cache_write_tokens=u.cache_write_tokens,
-                usage_source=u.usage_source,
-                pricing_id=u.pricing_id,
-                cost_usd=u.cost_usd,
+        if e.usage:
+            await session.execute(
+                insert(UsageRecord),
+                [
+                    {
+                        "request_id": e.id,
+                        "attempt_id": u.attempt_id,
+                        "organization_id": e.organization_id,
+                        "project_id": e.project_id,
+                        "api_key_id": e.api_key_id,
+                        "source": e.source,
+                        "provider": u.provider,
+                        "model_id": u.model_id,
+                        "input_tokens": u.input_tokens,
+                        "output_tokens": u.output_tokens,
+                        "cached_input_tokens": u.cached_input_tokens,
+                        "cache_write_tokens": u.cache_write_tokens,
+                        "usage_source": u.usage_source,
+                        "pricing_id": u.pricing_id,
+                        "cost_usd": u.cost_usd,
+                    }
+                    for u in e.usage
+                ],
             )
-            for u in e.usage
-        )
         r = e.reservation
         if r is None or not r.active or r.status is None:
             return

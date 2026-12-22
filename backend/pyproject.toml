@@ -15,7 +15,6 @@ dependencies = [
     "redis>=5.2",
     "httpx>=0.28",
     "structlog>=24.4",
-    "orjson>=3.10",
     "argon2-cffi>=23.1",
     "pyjwt>=2.10",
     "opentelemetry-api>=1.28",
@@ -78,6 +77,11 @@ exclude = ["migrations/"]
 
 [[tool.mypy.overrides]]
 module = ["asyncpg.*"]
+ignore_missing_imports = true
+
+# fastembed is the optional `semantic` extra (lazy import); CI type-checks without it.
+[[tool.mypy.overrides]]
+module = ["fastembed.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

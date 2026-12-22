@@ -81,7 +81,24 @@ make check                    # lint + mypy + tests, i.e. what CI runs
 - **Overriding targets.** Set `TEST_DATABASE_URL` and `TEST_REDIS_URL` to point at other instances.
 - **Test markers.**
   - `integration`: applied automatically to `tests/integration/*`.
-  - `live`: real provider calls. These are excluded by default and need API keys (from Phase 2).
+  - `live`: real provider calls. These are excluded by default, need API keys and are billed.
+  - `embeddings`: downloads and runs the local FastEmbed model (~130 MB, free). Excluded by
+    default.
+
+See [TESTING.md](TESTING.md) for what each suite covers.
+
+## Benchmarks
+
+```bash
+make up    # the benchmark talks to the running stack
+MODELMESH_ADMIN_EMAIL=you@example.com MODELMESH_ADMIN_PASSWORD=... \
+  uv run --project backend python benchmarks/gateway_bench.py [--quick] [--only overhead]
+uv run --project backend python benchmarks/analytics_bench.py --rows 500000 --drop
+```
+
+Results are written to `benchmarks/results/` (git-ignored). Laptop numbers are noisy: compare
+runs on the same machine, repeat before drawing conclusions, and record only measured figures in
+[BENCHMARKS.md](BENCHMARKS.md).
 
 ## Migrations
 
@@ -105,8 +122,14 @@ checks that the full downgrade and upgrade cycle works.
   never 403.
 - Never log secrets or prompt text. The redaction processor is a safety net, not a licence.
 - Ruff (lint and format) and strict MyPy must pass, both for `app/` and for `tests/`.
+- A new tenant-owned table needs `organization_id`, an entry in `TENANT_SCOPED_TABLES` (a test
+  enforces this) **and** an RLS policy in its migration (see migration `0008`).
+- A new setting that Compose should pass through goes into `x-backend-env` in
+  `docker-compose.yml` and into `.env.example` with a comment.
 
 ## Troubleshooting
+
+More in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 | Symptom | Fix |
 |---|---|

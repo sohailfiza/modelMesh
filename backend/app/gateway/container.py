@@ -90,7 +90,11 @@ def build_gateway(
         policies=policies,
         router=router,
         executor=executor,
-        request_log=RequestLogWriter(db.sessionmaker),
+        request_log=RequestLogWriter(
+            db.sessionmaker,
+            background=settings.request_log_background,
+            max_pending=settings.request_log_max_pending,
+        ),
         idempotency=IdempotencyStore(
             redis, lock_ttl_s=settings.idempotency_lock_ttl_s, ttl_s=settings.idempotency_ttl_s
         ),
