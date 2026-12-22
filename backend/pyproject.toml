@@ -26,6 +26,9 @@ dependencies = [
     "pgvector>=0.5.1",
     "numpy>=2.1",
     "jsonschema>=4.23",
+    "opentelemetry-instrumentation-sqlalchemy>=0.49b0",
+    "opentelemetry-instrumentation-redis>=0.49b0",
+    "opentelemetry-instrumentation-httpx>=0.49b0",
 ]
 
 [project.optional-dependencies]

@@ -17,6 +17,7 @@ from typing import Any
 
 from app.observability.logging import get_logger
 from app.observability.metrics import JOB_DURATION, JOBS_PROCESSED
+from app.observability.tracing import set_attributes, span
 from app.workers.queue import ClaimedJob, JobQueue
 
 log = get_logger("modelmesh.worker")
@@ -112,6 +113,17 @@ class Worker:
             log.info("worker_stopped", worker_id=self.worker_id)
 
     async def _execute(self, job: ClaimedJob) -> None:
+        # One trace per job execution; the handler's database, Redis and provider spans nest in it.
+        with span(
+            "modelmesh.job",
+            modelmesh__job_id=str(job.id),
+            modelmesh__job_kind=job.kind,
+            modelmesh__job_attempt=job.attempts,
+        ) as current:
+            outcome = await self._execute_job(job)
+            set_attributes(current, modelmesh__job_outcome=outcome)
+
+    async def _execute_job(self, job: ClaimedJob) -> str:
         handler = self.handlers.get(job.kind)
         started = time.monotonic()
         if handler is None:
@@ -119,7 +131,7 @@ class Worker:
                 job, self.worker_id, f"no handler for {job.kind}", retryable=False
             )
             JOBS_PROCESSED.labels(kind=job.kind, outcome="failed").inc()
-            return
+            return "failed"
         log.info("job_started", job_id=str(job.id), kind=job.kind, attempt=job.attempts)
         work: asyncio.Task[None] = asyncio.create_task(handler(job), name=f"handler-{job.kind}")
         lost = asyncio.Event()
@@ -151,6 +163,7 @@ class Worker:
             JOBS_PROCESSED.labels(kind=job.kind, outcome=outcome).inc()
             JOB_DURATION.labels(kind=job.kind).observe(time.monotonic() - started)
         log.info("job_finished", job_id=str(job.id), kind=job.kind, outcome=outcome)
+        return outcome
 
     async def _heartbeat(
         self, job: ClaimedJob, work: asyncio.Task[None], lost: asyncio.Event

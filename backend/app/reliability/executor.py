@@ -20,6 +20,7 @@ from app.core.settings import Settings
 from app.core.time import utcnow
 from app.observability.logging import get_logger
 from app.observability.metrics import FALLBACKS, PROVIDER_ATTEMPTS, PROVIDER_LATENCY, RETRIES
+from app.observability.tracing import add_event, end_attempt_span, start_span, use_span
 from app.providers.errors import ProviderError, ProviderErrorKind
 from app.providers.http import ProviderTimeout
 from app.providers.registry import ProviderRegistry
@@ -250,6 +251,7 @@ class ReliableExecutor:
                 attempts.append(
                     AttemptRecord(len(attempts) + 1, cand, "skipped_circuit_open", utcnow())
                 )
+                add_event("candidate_skipped", model=ref, reason="circuit_open")
                 continue
             try:
                 admitted = admit is None or await admit(cand)
@@ -259,6 +261,7 @@ class ReliableExecutor:
             if not admitted:
                 await self._breaker.release(ref)
                 attempts.append(AttemptRecord(len(attempts) + 1, cand, "skipped_budget", utcnow()))
+                add_event("candidate_skipped", model=ref, reason="budget")
                 budget_denied = True
                 continue
 
@@ -277,9 +280,19 @@ class ReliableExecutor:
                 record = AttemptRecord(len(attempts) + 1, cand, "success", utcnow())
                 attempts.append(record)
                 t0 = self._clock()
+                attempt_span = start_span(
+                    "modelmesh.provider.attempt",
+                    gen_ai__system=cand.model.provider,
+                    gen_ai__request__model=cand.model.provider_model_id,
+                    modelmesh__model=ref,
+                    modelmesh__attempt_no=record.attempt_no,
+                    modelmesh__candidate_index=index,
+                )
                 try:
-                    result = await call(cand, self._timeout(cand, remaining), remaining)
+                    with use_span(attempt_span, end_on_exit=False):
+                        result = await call(cand, self._timeout(cand, remaining), remaining)
                 except ProviderError as exc:
+                    end_attempt_span(attempt_span, exc.kind.value, exc.status_code)
                     elapsed = self._clock() - t0
                     record.outcome = "error"
                     record.error_kind = exc.kind.value
@@ -313,6 +326,10 @@ class ReliableExecutor:
                     RETRIES.labels(provider=cand.model.provider, error_kind=exc.kind.value).inc()
                     await self._sleep(delay)
                     continue
+                except BaseException as exc:
+                    end_attempt_span(attempt_span, type(exc).__name__, None)
+                    raise
+                end_attempt_span(attempt_span, None, None)
                 elapsed = self._clock() - t0
                 record.latency_ms = int(elapsed * 1000)
                 PROVIDER_ATTEMPTS.labels(

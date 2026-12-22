@@ -5,6 +5,7 @@ from __future__ import annotations
 from redis.asyncio import Redis
 
 from app.core.settings import Settings
+from app.observability.tracing import instrument_redis
 
 
 class RedisClient:
@@ -17,6 +18,7 @@ class RedisClient:
             decode_responses=False,
             health_check_interval=30,
         )
+        instrument_redis(self.client)
 
     def key(self, *parts: str) -> str:
         return self.prefix + ":".join(parts)

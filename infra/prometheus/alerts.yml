@@ -1,0 +1,56 @@
+# Example alert rules. Thresholds are starting points, not tuned on production traffic.
+groups:
+  - name: modelmesh-gateway
+    rules:
+      - alert: GatewayErrorRateHigh
+        expr: |
+          sum(rate(mm_gateway_requests_total{status="error"}[5m]))
+            / clamp_min(sum(rate(mm_gateway_requests_total[5m])), 1e-9) > 0.05
+          and sum(rate(mm_gateway_requests_total[5m])) > 0.1
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: More than 5% of gateway requests are failing.
+      - alert: GatewayOverheadP95High
+        expr: histogram_quantile(0.95, sum by (le) (rate(mm_gateway_overhead_seconds_bucket[5m]))) > 0.1
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: p95 gateway overhead (time excluding provider calls) is above 100 ms.
+      - alert: CircuitOpen
+        expr: max by (key) (mm_circuit_state) == 2
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Circuit for {{ $labels.key }} has been open for 5 minutes."
+      - alert: ProviderErrorsElevated
+        expr: |
+          sum by (provider) (rate(mm_provider_attempts_total{outcome!="success"}[5m]))
+            / clamp_min(sum by (provider) (rate(mm_provider_attempts_total[5m])), 1e-9) > 0.2
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "More than 20% of {{ $labels.provider }} attempts are failing."
+      - alert: RequestLogWritesFailing
+        expr: increase(mm_request_log_failures_total[10m]) > 0
+        labels: {severity: page}
+        annotations:
+          summary: Request-log writes are failing; usage and cost records may be missing.
+      - alert: DependencyErrors
+        expr: sum by (dependency) (increase(mm_dependency_errors_total[5m])) > 10
+        labels: {severity: ticket}
+        annotations:
+          summary: "Repeated errors talking to {{ $labels.dependency }}."
+  - name: modelmesh-worker
+    rules:
+      - alert: JobsFailing
+        expr: sum by (kind) (increase(mm_jobs_processed_total{outcome="failed"}[30m])) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "Background jobs of kind {{ $labels.kind }} failed permanently."
+      - alert: WorkerDown
+        expr: up{job="modelmesh-worker"} == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: The job worker is not being scraped; evaluations and maintenance are stalled.

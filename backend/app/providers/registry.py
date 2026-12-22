@@ -9,6 +9,7 @@ import httpx
 from app.core.errors import ServiceUnavailableError
 from app.core.settings import Settings
 from app.observability.logging import get_logger
+from app.observability.tracing import instrument_http_client
 from app.providers.anthropic import AnthropicProvider
 from app.providers.base import BaseLLMProvider, ProviderConfig
 from app.providers.gemini import GeminiProvider
@@ -42,13 +43,15 @@ class ProviderRegistry:
         timeout = default_timeout(settings)
 
         def client(base_url: str, headers: dict[str, str]) -> httpx.AsyncClient:
-            return build_client(
+            c = build_client(
                 base_url=base_url,
                 headers=headers,
                 timeout=timeout,
                 max_connections=settings.provider_max_connections,
                 max_keepalive=settings.provider_max_keepalive_connections,
             )
+            instrument_http_client(c)
+            return c
 
         providers: list[BaseLLMProvider] = []
         if settings.openai_api_key is not None:

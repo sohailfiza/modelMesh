@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.settings import Settings
+from app.observability.tracing import instrument_engine
 
 
 class Database:
@@ -30,6 +31,7 @@ class Database:
             echo=settings.database_echo,
             connect_args={"server_settings": {"application_name": settings.app_name}},
         )
+        instrument_engine(self.engine)
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def session(self) -> AsyncIterator[AsyncSession]:

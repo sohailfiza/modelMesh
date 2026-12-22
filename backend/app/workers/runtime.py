@@ -20,6 +20,7 @@ from app.experiments.service import complete_expired
 from app.gateway.container import Gateway, build_gateway
 from app.observability.logging import get_logger
 from app.observability.metrics import CACHE_STORE_ROWS_EXPIRED
+from app.observability.tracing import install_tracer_provider
 from app.providers.registry import ProviderRegistry
 from app.workers.queue import ClaimedJob, JobQueue
 from app.workers.worker import Handler, Recurring, Worker
@@ -68,6 +69,7 @@ def recurring_jobs(settings: Settings) -> list[Recurring]:
 
 
 async def run_worker(settings: Settings, *, once: bool = False) -> int:
+    install_tracer_provider(settings)
     db = Database(settings)
     redis = RedisClient(settings)
     providers = ProviderRegistry.from_settings(settings)

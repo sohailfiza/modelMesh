@@ -58,6 +58,7 @@ from app.observability.metrics import (
     ROUTING_REJECTIONS,
     TOKENS,
 )
+from app.observability.tracing import set_attributes, span
 from app.prompts.render import RenderError, render
 from app.prompts.resolver import PromptResolver, ResolvedPrompt
 from app.providers.errors import ProviderError
@@ -275,8 +276,21 @@ class ChatCompletionService:
                 "modelmesh.debug requires an API key with the 'debug' scope.",
                 code="scope_missing",
             )
+        # Identifiers only: end_user and metadata are client-supplied and may be personal data.
+        set_attributes(
+            modelmesh__request_id=str(ctx.request_id),
+            modelmesh__organization_id=str(p.organization_id),
+            modelmesh__project_id=str(p.project_id),
+            modelmesh__source=ctx.source,
+            modelmesh__stream=body.stream,
+        )
         effective, requested, prompt, assignment = await self._resolve(body, ctx)
         canonical = effective.to_canonical()
+        set_attributes(
+            modelmesh__requested_model=requested,
+            modelmesh__prompt_version_id=str(prompt.version_id) if prompt is not None else None,
+            modelmesh__experiment_id=str(assignment.experiment_id) if assignment else None,
+        )
         return _Prepared(
             body=effective,
             ctx=ctx,
@@ -344,9 +358,18 @@ class ChatCompletionService:
         return await self._decide(effective, effective.to_canonical(), principal, ctx.request_id)
 
     async def _route(self, prep: _Prepared) -> RoutingDecision:
-        decision = await self._decide(
-            prep.body, prep.canonical, prep.ctx.principal, prep.ctx.request_id
-        )
+        with span("modelmesh.route") as current:
+            decision = await self._decide(
+                prep.body, prep.canonical, prep.ctx.principal, prep.ctx.request_id
+            )
+            set_attributes(
+                current,
+                modelmesh__routing__strategy=decision.strategy,
+                modelmesh__routing__policy_scope=decision.policy.scope,
+                modelmesh__routing__primary=decision.primary.model.ref,
+                modelmesh__routing__candidates=len(decision.candidates),
+                modelmesh__routing__rejected=len(decision.rejected),
+            )
         ROUTING_DECISIONS.labels(
             strategy=decision.strategy, policy_scope=decision.policy.scope
         ).inc()
@@ -362,22 +385,24 @@ class ChatCompletionService:
         """Rate limits apply to every request, cache hits included. Runs after routing so the
         token pre-charge uses the chosen model's output cap (a hit settles it back to zero)."""
         assert prep.decision is not None
-        prep.limits = await self._admission.admit_limits(
-            prep.ctx.principal,
-            end_user=prep.body.user,
-            member=str(prep.ctx.request_id),
-            tokens=prep.est_input_tokens + prep.decision.primary.max_output_tokens,
-        )
+        with span("modelmesh.rate_limit"):
+            prep.limits = await self._admission.admit_limits(
+                prep.ctx.principal,
+                end_user=prep.body.user,
+                member=str(prep.ctx.request_id),
+                tokens=prep.est_input_tokens + prep.decision.primary.max_output_tokens,
+            )
 
     async def _open_budget(self, prep: _Prepared) -> None:
         """A budget session whose ``admit`` the executor calls per candidate. Only requests that
         will call a provider open one: a cache hit costs nothing and reserves nothing."""
-        prep.budget = await self._admission.budget_session(
-            prep.ctx.principal,
-            request_id=prep.ctx.request_id,
-            est_input_tokens=prep.est_input_tokens,
-            deadline_s=self._deadline(prep) - time.monotonic(),
-        )
+        with span("modelmesh.budget.open"):
+            prep.budget = await self._admission.budget_session(
+                prep.ctx.principal,
+                request_id=prep.ctx.request_id,
+                est_input_tokens=prep.est_input_tokens,
+                deadline_s=self._deadline(prep) - time.monotonic(),
+            )
 
     # --- response cache -------------------------------------------------------------------
 
@@ -385,12 +410,18 @@ class ChatCompletionService:
         if self._cache is None:
             return None
         assert prep.decision is not None
-        lookup = await self._cache.lookup(
-            prep.body,
-            prep.ctx.principal,
-            prep.decision,
-            prompt_version_id=prep.prompt.version_id if prep.prompt is not None else None,
-        )
+        with span("modelmesh.cache.lookup") as current:
+            lookup = await self._cache.lookup(
+                prep.body,
+                prep.ctx.principal,
+                prep.decision,
+                prompt_version_id=prep.prompt.version_id if prep.prompt is not None else None,
+            )
+            set_attributes(
+                current,
+                modelmesh__cache__result=lookup.result,
+                modelmesh__cache__similarity=lookup.similarity,
+            )
         prep.cache = lookup
         e = prep.entry
         e.cache_result = lookup.result
@@ -653,6 +684,19 @@ class ChatCompletionService:
             e.error_type = error.error_type
             e.error_code = error.code
         GATEWAY_OVERHEAD.observe(overhead)
+        set_attributes(
+            modelmesh__status=e.status,
+            modelmesh__error_code=e.error_code,
+            modelmesh__final_provider=e.final_provider,
+            modelmesh__final_model_id=str(e.final_model_id) if e.final_model_id else None,
+            modelmesh__cache_result=e.cache_result,
+            modelmesh__fallback_used=e.fallback_used,
+            modelmesh__attempts=len(e.attempts),
+            modelmesh__input_tokens=e.input_tokens,
+            modelmesh__output_tokens=e.output_tokens,
+            modelmesh__cost_usd=float(e.cost_usd) if e.cost_usd is not None else None,
+            modelmesh__gateway_overhead_ms=e.gateway_overhead_ms,
+        )
         GATEWAY_REQUESTS.labels(
             endpoint=ENDPOINT, status=e.status, stream=str(e.stream).lower()
         ).inc()

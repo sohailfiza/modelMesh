@@ -86,6 +86,7 @@ services:
     environment:
       <<: *backend-env
       WORKER_METRICS_PORT: "9101"
+      OTEL_SERVICE_NAME: modelmesh-worker
     volumes:
       - embeddings:/data/fastembed
     healthcheck:
@@ -109,6 +110,22 @@ services:
     depends_on:
       api:
         condition: service_started
+
+  # --- optional: `docker compose --profile observability up -d` -----------------------------
+  # Set OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 in .env so the API and worker export spans.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:${JAEGER_UI_HOST_PORT:-16686}:16686"
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: ["observability"]
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
 
 volumes:
   pgdata:
