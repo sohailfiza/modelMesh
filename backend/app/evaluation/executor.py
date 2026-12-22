@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -31,6 +32,8 @@ from app.database.models import (
     EvaluationResult,
     EvaluationRun,
     EvaluationRunTarget,
+    Prompt,
+    PromptVersion,
 )
 from app.evaluation.metrics import (
     JudgeCall,
@@ -62,6 +65,7 @@ class _Pair:
     messages: list[ChatMessage]
     target: EvaluationRunTarget
     repetition: int
+    variables: dict[str, Any] | None = None
 
 
 class _Stop:
@@ -147,6 +151,21 @@ class EvaluationExecutor:
                     )
                 ).all()
             }
+            # Prompt targets render by (name, version), resolved once here.
+            prompt_refs = {
+                pv_id: {"name": name, "version": number}
+                for pv_id, name, number in (
+                    await session.execute(
+                        select(PromptVersion.id, Prompt.name, PromptVersion.version)
+                        .join(Prompt, Prompt.id == PromptVersion.prompt_id)
+                        .where(
+                            PromptVersion.id.in_(
+                                [t.prompt_version_id for t in targets if t.prompt_version_id]
+                            )
+                        )
+                    )
+                ).all()
+            }
             spent = await self._spent(session, run.id)
             run.status = "running"
             run.started_at = run.started_at or func.now()
@@ -190,10 +209,11 @@ class EvaluationExecutor:
         def pairs() -> Iterator[_Pair]:
             for rep in range(int(config["repetitions"])):
                 for case in cases:
-                    messages = CaseInput.model_validate(case.input).to_messages()
+                    parsed_input = CaseInput.model_validate(case.input)
+                    messages = parsed_input.to_messages()
                     for target in targets:
                         if (target.id, case.id, rep) not in done:
-                            yield _Pair(case, messages, target, rep)
+                            yield _Pair(case, messages, target, rep, parsed_input.variables)
 
         work = pairs()
         lock = asyncio.Lock()
@@ -204,7 +224,9 @@ class EvaluationExecutor:
 
         async def worker() -> None:
             while (pair := await next_pair()) is not None:
-                cost = await self._run_pair(run_id, org_id, principal, pair, parsed, services, stop)
+                cost = await self._run_pair(
+                    run_id, org_id, principal, pair, parsed, services, stop, prompt_refs
+                )
                 state["spent"] += cost
                 if cap is not None and state["spent"] >= cap:
                     stop.set("cost_cap_reached", f"Stopped at the run's cost cap of {cap} USD.")
@@ -255,26 +277,34 @@ class EvaluationExecutor:
         metrics: list[tuple[Metric, Any]],
         services: MetricServices,
         stop: _Stop,
+        prompt_refs: dict[uuid.UUID, dict[str, Any]] | None = None,
     ) -> Decimal:
         """Execute and score one pair; returns the target call's cost (judge costs are added by
         the judge callback)."""
         request_id = uuid7()
-        body = chat_body(
-            pair.target.model,
-            [m.model_dump(mode="json", exclude_none=True) for m in pair.messages],
-            pair.target.params,
-            {
-                "evaluation_run_id": str(run_id),
-                "evaluation_case_id": str(pair.case.id),
-                "evaluation_target": pair.target.label,
-            },
-        )
+        prompt: dict[str, Any] | None = None
+        if pair.target.prompt_version_id is not None and prompt_refs:
+            prompt = {
+                **prompt_refs[pair.target.prompt_version_id],
+                "variables": pair.variables or {},
+            }
         started = time.monotonic()
         output: dict[str, Any] | None = None
         error: dict[str, Any] | None = None
         usage: dict[str, Any] = {}
         cost: Decimal | None = None
         try:
+            body = chat_body(
+                pair.target.model,
+                [m.model_dump(mode="json", exclude_none=True) for m in pair.messages],
+                pair.target.params,
+                {
+                    "evaluation_run_id": str(run_id),
+                    "evaluation_case_id": str(pair.case.id),
+                    "evaluation_target": pair.target.label,
+                },
+                prompt,
+            )
             resp = await self._chat.complete(
                 body, GatewayContext(principal, request_id, source="evaluation")
             )
@@ -289,6 +319,15 @@ class EvaluationExecutor:
                 "provider": mm.get("provider"),
                 "usage_source": mm.get("usage_source"),
                 "fallback": mm.get("fallback", False),
+            }
+        except ValidationError as exc:
+            error = {
+                "type": "invalid_request_error",
+                "code": "invalid_payload",
+                "status": 400,
+                "message": f"case cannot form a request: {exc.errors()[0]['msg']}"[
+                    :MAX_ERROR_MESSAGE
+                ],
             }
         except AppError as err:
             error = {

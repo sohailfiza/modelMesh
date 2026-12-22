@@ -123,6 +123,13 @@ class Settings(BaseSettings):
     embedding_cache_dir: str | None = None
     embedding_warmup: bool = True
 
+    # --- Prompts and experiments (LLD §10-11) ---
+    # How long other processes may keep serving a moved prompt label or an experiment's old
+    # status; the process that made the change applies it immediately.
+    prompt_cache_ttl_s: float = Field(default=5.0, ge=0)
+    experiment_cache_ttl_s: float = Field(default=5.0, ge=0)
+    experiment_expiry_interval_s: float = Field(default=60.0, gt=0)
+
     # --- Background worker and job queue (LLD §13) ---
     worker_concurrency: int = Field(default=2, ge=1, le=32)  # jobs run at once per worker
     worker_poll_interval_s: float = Field(default=1.0, gt=0)

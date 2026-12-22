@@ -72,7 +72,12 @@ class ResponseCache:
         return self.embedder.state if self.embedder is not None else "disabled"
 
     async def lookup(
-        self, body: GatewayChatRequest, principal: ApiKeyPrincipal, decision: RoutingDecision
+        self,
+        body: GatewayChatRequest,
+        principal: ApiKeyPrincipal,
+        decision: RoutingDecision,
+        *,
+        prompt_version_id: uuid.UUID | None = None,
     ) -> CacheLookup:
         allowed = {c.model.id for c in decision.candidates if model_allows_cache(c.model)}
         cfg = await self.configs.get(principal.organization_id, principal.project_id)
@@ -94,10 +99,11 @@ class ResponseCache:
         out.ns = namespace(
             organization_id=principal.organization_id,
             project_id=principal.project_id,
-            requested_model=body.model,
+            requested_model=body.model_name,
             policy_id=decision.policy.id,
             policy_version=decision.policy.version,
             strategy=decision.strategy,
+            prompt_version_id=prompt_version_id,
             generations=generations,
         )
         consulted = False

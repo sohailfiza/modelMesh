@@ -1,10 +1,12 @@
-"""Statistics for evaluation reports (LLD §12.4). Deterministic: every resampling uses a fixed
-seed, so the same results always produce the same report."""
+"""Statistics for evaluation reports (LLD §12.4) and experiment analysis (LLD §11).
+Deterministic: every resampling uses a fixed seed, so the same data always produce the same
+report."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -31,8 +33,8 @@ def _bootstrap_means(values: np.ndarray, rng: np.random.Generator) -> np.ndarray
     return out
 
 
-def _ci(samples: np.ndarray) -> tuple[float, float]:
-    low, high = np.percentile(samples, [100 * ALPHA / 2, 100 * (1 - ALPHA / 2)])
+def _ci(samples: np.ndarray, alpha: float = ALPHA) -> tuple[float, float]:
+    low, high = np.percentile(samples, [100 * alpha / 2, 100 * (1 - alpha / 2)])
     return float(low), float(high)
 
 
@@ -92,3 +94,34 @@ def percentile(values: Sequence[float], q: float) -> float | None:
     if not values:
         return None
     return float(np.percentile(np.asarray(values, dtype=float), q))
+
+
+def two_proportion_test(x_a: int, n_a: int, x_b: int, n_b: int, alpha: float) -> dict[str, Any]:
+    """Two-sided two-proportion z-test of H0: p_a = p_b (pooled variance), plus a normal
+    (unpooled) confidence interval at level 1 - alpha for p_b - p_a."""
+    if n_a == 0 or n_b == 0:
+        return {"diff": None, "p_value": None, "ci": None}
+    p_a, p_b = x_a / n_a, x_b / n_b
+    diff = p_b - p_a
+    pooled = (x_a + x_b) / (n_a + n_b)
+    se0 = math.sqrt(pooled * (1 - pooled) * (1 / n_a + 1 / n_b))
+    p_value = 1.0 if se0 == 0 else math.erfc(abs(diff) / se0 / math.sqrt(2))
+    z = NormalDist().inv_cdf(1 - alpha / 2)
+    se = math.sqrt(p_a * (1 - p_a) / n_a + p_b * (1 - p_b) / n_b)
+    return {"diff": diff, "p_value": p_value, "ci": [diff - z * se, diff + z * se]}
+
+
+def mean_difference(a: Sequence[float], b: Sequence[float], alpha: float) -> dict[str, Any]:
+    """Difference of means (b - a) of two independent samples with a percentile-bootstrap
+    confidence interval at level 1 - alpha (each sample resampled separately)."""
+    if not a or not b:
+        return {"diff": None, "ci": None}
+    arr_a = np.asarray(a, dtype=float)
+    arr_b = np.asarray(b, dtype=float)
+    diff = float(arr_b.mean() - arr_a.mean())
+    if len(arr_a) < 2 or len(arr_b) < 2:
+        return {"diff": diff, "ci": [diff, diff]}
+    rng = _rng()
+    samples = _bootstrap_means(arr_b, rng) - _bootstrap_means(arr_a, rng)
+    low, high = _ci(samples, alpha)
+    return {"diff": diff, "ci": [low, high]}

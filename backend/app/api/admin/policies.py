@@ -11,6 +11,7 @@ from app.api.deps import OrgAccessDep, PlatformAdmin, SessionDep, require_org_ro
 from app.api.gateway.deps import GatewayDep
 from app.billing.tokens import estimate_input_tokens
 from app.catalog.snapshot import load_snapshot
+from app.core.errors import InvalidRequestError
 from app.gateway.service import required_capabilities
 from app.routing.admin import PolicyAdminService
 from app.routing.policies import load_tenant_policies
@@ -134,12 +135,16 @@ async def simulate_routing(
     """Return the routing decision for a sample request without calling any provider."""
     await PolicyAdminService(session).check_project(access, body.project_id)
     req = body.request
+    if req.model is None:
+        raise InvalidRequestError(
+            "Routing simulation needs an explicit model.", param="request.model"
+        )
     canonical = req.to_canonical()
     routing = req.options.routing
     tenant = await load_tenant_policies(session, access.organization_id, body.project_id)
     decision = await gateway.router.route(
         RoutingRequest(
-            requested_model=req.model,
+            requested_model=req.model_name,
             required_capabilities=required_capabilities(req, canonical),
             est_input_tokens=estimate_input_tokens(canonical),
             max_output_tokens=req.output_limit,

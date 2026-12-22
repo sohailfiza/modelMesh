@@ -109,7 +109,7 @@ class EvaluationRun(UUIDPrimaryKey, CreatedAt, Base):
     )
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
     dataset_version_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("evaluation_dataset_versions.id", ondelete="RESTRICT")
+        ForeignKey("evaluation_dataset_versions.id")  # NO ACTION: see DATABASE_DESIGN §3.6
     )
     name: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(16), server_default=text("'queued'"))
@@ -141,7 +141,9 @@ class EvaluationRunTarget(UUIDPrimaryKey, Base):
     label: Mapped[str] = mapped_column(String(64))
     ordinal: Mapped[int] = mapped_column(Integer)
     model: Mapped[str] = mapped_column(String(200))  # model ref, bare name or policy alias
-    prompt_version_id: Mapped[uuid.UUID | None]  # FK added with prompts (Phase 7)
+    prompt_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("prompt_versions.id")  # NO ACTION: see DATABASE_DESIGN §3.6
+    )
     params: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'::jsonb"))
 
 

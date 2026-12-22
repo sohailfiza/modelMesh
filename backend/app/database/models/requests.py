@@ -45,6 +45,11 @@ class RequestLog(CreatedAt, Base):
             postgresql_where=text("client_request_id IS NOT NULL"),
         ),
         Index("ix_requests_created_brin", "created_at", postgresql_using="brin"),
+        Index(
+            "ix_requests_prompt_version",
+            "prompt_version_id",
+            postgresql_where=text("prompt_version_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, sort_order=-100)  # = request id
@@ -62,6 +67,9 @@ class RequestLog(CreatedAt, Base):
     requested_model: Mapped[str] = mapped_column(String(256))
     routing_policy_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("routing_policies.id", ondelete="SET NULL")
+    )
+    prompt_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("prompt_versions.id", ondelete="SET NULL")
     )
     final_provider: Mapped[str | None] = mapped_column(String(63))
     final_model_id: Mapped[uuid.UUID | None] = mapped_column(

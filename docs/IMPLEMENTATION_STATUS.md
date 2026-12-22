@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 6)_
+_Last updated: 2026-12-22 (end of Phase 7)_
 
 Legend:
 - ✅ implemented and tested
@@ -19,8 +19,9 @@ Legend:
 | 4: Usage, cost, rate limits, budgets | ✅ (details below) |
 | 5: Caching | ✅ (details below) |
 | 6: Evaluation engine and job queue | ✅ (details below) |
-| 7: Experiments and prompt management | next |
-| 8–9 | 📐 |
+| 7: Experiments and prompt management | ✅ (details below) |
+| 8: Dashboard | next |
+| 9 | 📐 |
 
 ## Phase 1: Backend foundation
 
@@ -299,7 +300,7 @@ Design and behavior: [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md), [LLD §12–1
 | Item | Status | Notes |
 |---|---|---|
 | Datasets and versions | ✅ | Migration `0005`. Versions and cases are immutable: a DB trigger rejects updates, and a version identical to the latest is refused (content hash). Up to 10,000 cases per version; JSON body (no JSONL upload yet). |
-| Runs and targets | ✅ | Targets are a model ref, bare name or policy alias plus generation params. Targets and the judge model are dry-routed when the run is created. `prompt_version_id` reserved for Phase 7. |
+| Runs and targets | ✅ | Targets are a model ref, bare name or policy alias plus generation params. Targets and the judge model are dry-routed when the run is created. Prompt targets added in Phase 7. |
 | Execution | ✅ | Worker job `evaluation.run`. Missing pairs run with `concurrency` coroutines through `ChatCompletionService` (`source = evaluation`): routing, retries, fallback, budgets and accounting apply; rate limits and cache do not. Resume after a crash relies on the unique pair key. |
 | Stopping | ✅ | Cancellation (queued: immediate; running: within about 2 s), `max_cost_usd` (target plus judge spend), hard budget refusal. Partial results are kept and the report is marked incomplete. |
 | Metrics | ✅ | exact_match, contains, regex_match, json_valid, json_schema, numeric_tolerance, semantic_similarity (local embeddings), llm_judge; plus latency, tokens, cost and failure rate per target. `task-specific` scoring is covered by regex, JSON Schema and judge rubrics; there is no plug-in loading from user code. |
@@ -349,6 +350,80 @@ Design and behavior: [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md), [LLD §12–1
 - **Adding the `mock/judge` model broke the mock provider's model-list test.** The expected list
   was updated.
 
+## Phase 7: Prompts, experiments and feedback
+
+Design and behavior: [PROMPTS_AND_EXPERIMENTS.md](PROMPTS_AND_EXPERIMENTS.md),
+[LLD §9–11](LLD.md#10-prompts).
+
+| Item | Status | Notes |
+|---|---|---|
+| Prompt templates and versions | ✅ | Migration `0006`. `{{ name }}` placeholders only, JSON Schema variables with defaults, validation when written. Drafts editable; published versions immutable (DB trigger); archive. |
+| Labels, release and rollback | ✅ | Labels point at published versions; moves audited with from/to version. Applied immediately in the process that moved them; elsewhere within 5 s. |
+| Gateway rendering (`modelmesh.prompt`) | ✅ | Rendered messages first, request messages appended; default model and params; published versions only; version id on the request row, in the response and in the cache namespace. |
+| Prompt testing | ✅ | `POST .../versions/{v}/test` runs once through the gateway service (`source = prompt_test`), drafts included. |
+| Prompt evaluation | ✅ | Evaluation targets with a `prompt` render case `variables`; labels pinned when the run is created. |
+| Experiments | ✅ | Match on model and/or prompt; variants change model and/or prompt version; deterministic hash bucketing per request, end user or API key; assignments recorded with the request; one running experiment per match; start/pause/complete; auto-complete at `ends_at` (worker job). Enrolled requests bypass the cache. |
+| Experiment analysis | ✅ | Error rate (two-proportion z-test), latency, cost, feedback (bootstrap CI of the difference); min samples per variant; Bonferroni for several challengers; winner only on the primary metric; interim results flagged. |
+| Feedback (`POST /v1/feedback`) | ✅ | Score 0–1 and/or label per request, last write wins, project-scoped. |
+| Routing-policy variants | 🟡 | A variant routes to a policy by naming its alias as `model`; there is no separate `routing_policy_id` field. |
+| Sequential testing, automatic winner promotion | ⏳ | Not planned for v1; interim results are flagged instead. |
+
+### Verification (local, 2026-12-22)
+
+- `pytest`: full suite **534 passed** (11 opt-in tests deselected), branch coverage **94 %**.
+  `app/prompts` 92–93 %, `app/experiments` 91–99 %.
+- New tests:
+  - 17 unit tests: rendering, template validation, request schema, prompt defaults, bucketing,
+    variant boundaries, units, matching, two-proportion test, mean difference, analysis
+    verdicts, experiment schema.
+  - 9 prompt integration tests: lifecycle and rollback audit, DB immutability, gateway
+    rendering, error codes, label move and cache split, prompt test endpoint, isolation,
+    evaluation with prompt targets, listing and labels.
+  - 9 experiment integration tests: assignment and recording, sticky end-user assignment,
+    lifecycle and conflicts, failing variant losing on error rate, feedback, prompt-version
+    variants, worker auto-complete, isolation and RBAC, draft edits.
+  - 1 concurrency test for dataset versions.
+- `ruff check`, `ruff format --check`, `mypy --strict` (`app` + `tests`): clean.
+- Migration `0006`: upgrade, `alembic check` (no drift), downgrade to `0005` and re-upgrade on a
+  scratch DB. The version foreign keys are confirmed as NO ACTION.
+- Docker Compose smoke test (rebuilt images; `migrate` ran `0006`):
+  - A prompt with two versions rendered v2, then v1 after a label rollback. The test endpoint
+    ran a version in 23 ms.
+  - An end-user experiment (`mock/echo` vs `mock/lorem`) over 300 requests from 60 users split
+    145/155. No user saw two variants.
+  - With 80 feedback scores and `min_samples_per_variant` 50:
+    - latency: `no_significant_difference` (both mock models answer in about 1 ms);
+    - cost: `control_better` (lorem returns more tokens);
+    - feedback: `insufficient_data` (41 and 39 scores).
+  - The worker ran `experiments.complete_expired`.
+- These are mock-provider numbers and say nothing about real models.
+- **Not verified:** experiments on real traffic volumes, the analysis query beyond tens of
+  thousands of assignments, label propagation timing across several API processes.
+
+### Deviations from the Phase 0 design
+
+| Design said | Implemented | Why |
+|---|---|---|
+| Pipeline: RenderPrompt → AssignExperiment | ResolvePrompt → AssignExperiment → RenderPrompt | A variant may replace the prompt version, so assignment has to come before rendering |
+| `match` as free JSON with one running experiment per `match->>'alias'` | `match_model` and `match_prompt` columns, a canonical `match_key`, and a partial unique index on it | Explicit, validated fields; prompt-based experiments need a second key |
+| Variants with `model_ref` or `routing_policy_id` | A single `model` field (model ref, name or policy alias), plus `prompt_version` | Same resolution as gateway requests and evaluation targets |
+| Unit without an id assigned anyway | Not enrolled | Random assignment would break per-unit consistency |
+| Version FKs with RESTRICT (`evaluation_runs.dataset_version_id` in 0005) | NO ACTION | RESTRICT can fail inside a project or organization cascade delete |
+
+### Problems found and fixed during Phase 7
+
+- **Starting a conflicting experiment returned a 500 instead of 409.** The error message read
+  an attribute of the ORM row after the rollback had expired it, which triggered a lazy load
+  outside the async context. The value is now read before the commit.
+- **Duplicate experiment names returned a 500.** The unique violation surfaced at the `flush`
+  before the variants were inserted, outside the `try` around `commit`.
+- **The same flush-ordering bug existed in Phase 6 dataset versions.** Two concurrent writers
+  of version N+1 produced a 500 instead of 409 `dataset_version_conflict`. A new test sends six
+  concurrent writes; four of them collided on each of three runs and all received 409.
+- **Patching an experiment's dates would have written JSON strings into datetime columns.**
+  Found in code review before the tests ran; fields are now applied as Python values. The
+  draft-edit test covers the path.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -369,7 +444,7 @@ Design and behavior: [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md), [LLD §12–1
 | Exact + semantic cache (5.7) | ✅ (local embeddings; provider embeddings ⏳) | 5 |
 | Evaluation engine + LLM-as-a-judge (5.8) | ✅ | 6 |
 | Postgres job queue + worker (ADR-0008) | ✅ | 6 |
-| Experiments, prompt management, feedback (5.9, 5.10) | 📐 | 7 |
+| Experiments, prompt management, feedback (5.9, 5.10) | ✅ | 7 |
 | Dashboard (7) | 📐 | 8 |
 | Full OpenTelemetry, metrics, load and failure tests (9, 10) | 📐 | 9 |
 | Postgres RLS | ⏳ | 9 |

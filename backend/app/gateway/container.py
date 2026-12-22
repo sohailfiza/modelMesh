@@ -13,10 +13,12 @@ from app.catalog.snapshot import CatalogCache
 from app.core.redis import RedisClient
 from app.core.settings import Settings
 from app.database.session import Database
+from app.experiments.assign import ExperimentAssigner
 from app.gateway.admission import AdmissionControl
 from app.gateway.idempotency import IdempotencyStore
 from app.gateway.request_log import RequestLogWriter
 from app.gateway.service import ChatCompletionService
+from app.prompts.resolver import PromptResolver
 from app.providers.registry import ProviderRegistry
 from app.rate_limiting.limiter import RateLimiter
 from app.rate_limiting.policies import LimitStore
@@ -39,6 +41,8 @@ class Gateway:
     providers: ProviderRegistry
     admission: AdmissionControl
     cache: ResponseCache
+    prompts: PromptResolver
+    experiments: ExperimentAssigner
 
     def invalidate_caches(self) -> None:
         self.catalog.invalidate()
@@ -46,6 +50,8 @@ class Gateway:
         self.stats.clear_cache()
         self.admission.invalidate()
         self.cache.invalidate()
+        self.prompts.invalidate()
+        self.experiments.invalidate()
 
 
 def build_gateway(
@@ -72,6 +78,8 @@ def build_gateway(
         semantic=SemanticCache(db.sessionmaker),
         embedder=build_embedder(settings.embedding_provider, settings.embedding_cache_dir),
     )
+    prompts = PromptResolver(db.sessionmaker, settings.prompt_cache_ttl_s)
+    experiments = ExperimentAssigner(db.sessionmaker, settings.experiment_cache_ttl_s)
     chat = ChatCompletionService(
         settings=settings,
         catalog=catalog,
@@ -84,7 +92,20 @@ def build_gateway(
         ),
         admission=admission,
         cache=cache,
+        prompts=prompts,
+        experiments=experiments,
     )
     return Gateway(
-        catalog, policies, stats, breaker, router, executor, chat, providers, admission, cache
+        catalog,
+        policies,
+        stats,
+        breaker,
+        router,
+        executor,
+        chat,
+        providers,
+        admission,
+        cache,
+        prompts,
+        experiments,
     )

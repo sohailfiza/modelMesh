@@ -204,7 +204,6 @@ class DatasetService:
             created_by=access.principal.user_id,
         )
         self.session.add(version)
-        await self.session.flush()  # the version row before its cases (no ORM relationship)
         rows = [
             {
                 "id": uuid7(),
@@ -218,8 +217,6 @@ class DatasetService:
             }
             for i, c in enumerate(body.cases)
         ]
-        for start in range(0, len(rows), _INSERT_BATCH):
-            await self.session.execute(insert(EvaluationCase), rows[start : start + _INSERT_BATCH])
         record_audit(
             self.session,
             actor=access.actor,
@@ -230,6 +227,12 @@ class DatasetService:
             changes={"version": version.version, "case_count": version.case_count},
         )
         try:
+            # A concurrent writer of the same version number fails here, at the flush.
+            await self.session.flush()  # the version row before its cases (no relationship)
+            for start in range(0, len(rows), _INSERT_BATCH):
+                await self.session.execute(
+                    insert(EvaluationCase), rows[start : start + _INSERT_BATCH]
+                )
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()

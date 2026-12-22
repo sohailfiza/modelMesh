@@ -66,6 +66,8 @@ passed through verbatim: they are logged in redacted form and summarized in `mes
 | `X-ModelMesh-Route` | out | Routing strategy plus a short explanation (≤ 256 chars) |
 | `X-ModelMesh-Budget-Warning` | out | Set when a budget's spend is at or above its lowest warning threshold, e.g. `project/monthly used=0.83` |
 | `X-ModelMesh-Idempotent-Replay` | out | `true` when the response is a stored idempotent replay |
+| `X-ModelMesh-Prompt` | out | `name@version` of the managed prompt that was rendered |
+| `X-ModelMesh-Experiment` | out | `<experiment id>; variant=<name>` when the request was enrolled |
 
 ### Pagination and filters (Admin)
 
@@ -77,8 +79,7 @@ passed through verbatim: they are logged in redacted form and summarized in `mes
 
 ### `POST /v1/chat/completions`
 
-> Status: **implemented** (Phases 3–5), except `modelmesh.prompt` (Phase 7), which is rejected as
-> an unknown field until then. Requires the `chat` scope.
+> Status: **implemented** (Phases 3–7). Requires the `chat` scope.
 
 The body is OpenAI-compatible, plus an optional `modelmesh` extension object. With OpenAI SDKs,
 pass it through `extra_body`.
@@ -130,8 +131,23 @@ project and organization settings for this request; `exact_output_required: true
 semantic layer only. By default only deterministic requests (`temperature: 0` or a `seed`) are
 cached, and only by exact match. The rules are in LLD §8.
 
-**When `prompt` is given:** the prompt's rendered messages come first, then any `messages` from
-the request are appended. The resolved `prompt_version_id` is recorded.
+**When `prompt` is given** (`{name, version | label, variables}`, label default `production`):
+- The rendered messages come first, then any `messages` from the request are appended.
+  `messages` may be empty.
+- `model` may be omitted when the version has a `default_model`. The version's
+  `default_params` fill only the parameters the request leaves unset.
+- Only published versions serve gateway traffic. A draft returns 400
+  `prompt_version_not_published`.
+- An unknown prompt, version or label returns 404 `prompt_not_found`. Variables that do not fit
+  the version's schema return 400 `prompt_render_failed`.
+- The resolved `prompt_version_id` is recorded on the request, returned as
+  `modelmesh.prompt: {name, version, version_id}` and in `X-ModelMesh-Prompt: name@version`.
+
+**Experiments:** a request matching a running experiment of its project may be routed to the
+variant's model or prompt version.
+- Such requests carry `modelmesh.experiment: {id, variant}` and
+  `X-ModelMesh-Experiment: <id>; variant=<name>`.
+- They do not use the response cache.
 
 **Non-streaming response:**
 
@@ -216,10 +232,17 @@ Response: `{"window": {...}, "group_by": "day", "currency": "USD", "data": [{"bu
 "output_tokens": n, "total_tokens": n, "cost_usd": "...", "cost_per_success_usd": "...",
 "estimated_usage_requests": n}]}`. Model buckets also carry `label` (`provider/name`).
 
-### `POST /v1/feedback` *(Phase 7)*
+### `POST /v1/feedback`
 
-Body: `{"request_id": "...", "score": 0..1, "label": "thumbs_up", "comment": "..."}`. Scoped to the
-key's project. One feedback per request; the last write wins.
+> Status: **implemented** (Phase 7). Requires the `chat` scope.
+
+Body: `{"request_id": "...", "score": 0..1, "label": "thumbs_up", "comment": "..."}`, with at
+least one of `score` and `label`. The comment is at most 2,048 characters.
+- Scoped to the key's project: another project's request id returns 404, the same as an unknown
+  one.
+- One feedback per request; the last write replaces earlier ones.
+- Returns `{"object": "feedback", "request_id", "score", "label", "comment", "updated_at"}`.
+- Feedback scores feed the `feedback_score` metric of experiments.
 
 ### `POST /v1/embeddings` *(planned)*
 
@@ -343,15 +366,20 @@ Organization and project `settings.cache` (`mode`, `ttl_s`, `semantic_threshold`
 `400` with `param: "settings.cache"`. Organization settings also accept `budget_fail_open`
 (boolean).
 
-### Prompts
+### Prompts (implemented, Phase 7)
+
+All paths are under `/admin/v1/orgs/{org_id}/projects/{pid}/prompts`. V = any member, D =
+developer or higher.
 
 | Method & path | Role |
 |---|---|
-| `GET/POST /orgs/{org_id}/projects/{pid}/prompts` | V/D |
-| `GET/POST .../prompts/{id}/versions` · `GET .../versions/{v}` | V/D |
-| `POST .../versions/{v}/publish` | D |
-| `PUT .../prompts/{id}/labels/{label}` `{version}` (rollback = move label) | D |
-| `POST .../versions/{v}/test` `{variables, model?}` (runs once; recorded as `source=prompt_test`) | D |
+| `GET ?include_archived=` · `POST` `{name, description?, tags?}` (409 `prompt_name_taken`) | V / D |
+| `GET /{id}` (with `latest_version` and `labels`) · `PATCH /{id}` `{description?, tags?, archived?}` | V / D |
+| `GET /{id}/versions` · `POST /{id}/versions` `{template: [{role, content}], variables (JSON Schema), default_model?, default_params?, changelog?}`, created as a draft. Returns 400 `invalid_prompt_template` | V / D |
+| `GET /{id}/versions/{v}` · `PATCH /{id}/versions/{v}` (drafts only; 409 `prompt_version_immutable`) | V / D |
+| `POST /{id}/versions/{v}/publish` `{label?}` (optionally moves a label too) · `POST /{id}/versions/{v}/archive` (409 `prompt_version_labelled` while labelled) | D |
+| `GET /{id}/labels` · `PUT /{id}/labels/{label}` `{version}` (published versions only; rollback = move the label back; audited) · `DELETE /{id}/labels/{label}` | V / D |
+| `POST /{id}/versions/{v}/test` `{variables, messages?, model?, params?}`. Runs the version once (drafts allowed), recorded with `source=prompt_test`, and returns the content, usage, cost and latency | D |
 
 ### Evaluation (implemented, Phase 6)
 
@@ -365,22 +393,25 @@ payload shapes.
 | `GET /metrics`: the available metrics, each with `kind`, `requires_reference`, `model_graded` and its config JSON Schema | V |
 | `GET /projects/{pid}/datasets` (with latest version) · `POST` `{name, description?, task_type?}` (409 `dataset_name_taken`) | V / D |
 | `GET /projects/{pid}/datasets/{id}`: dataset with all versions | V |
-| `POST /projects/{pid}/datasets/{id}/versions` `{cases: [{input: {messages}\|{prompt}, reference?, external_id?, metadata?}], notes?}`, at most 10,000 cases. Returns 409 `dataset_version_unchanged` if the content hash equals the latest version's | D |
+| `POST /projects/{pid}/datasets/{id}/versions` `{cases: [{input: {messages}\|{prompt}\|{variables, messages?}, reference?, external_id?, metadata?}], notes?}`, at most 10,000 cases. Returns 409 `dataset_version_unchanged` if the content hash equals the latest version's | D |
 | `GET /projects/{pid}/datasets/{id}/versions/{v}/cases?limit&cursor` | V |
 | `GET /projects/{pid}/eval-runs?limit&cursor` | V |
-| `POST /projects/{pid}/eval-runs` `{name, dataset_id, dataset_version?, targets: [{label, model, params?}], metrics: [{name, config?}], repetitions?, concurrency?, max_cost_usd?}`. Targets and the judge model are dry-routed before anything is stored; an unroutable model returns 400 naming the offending `param` | D |
+| `POST /projects/{pid}/eval-runs` `{name, dataset_id, dataset_version?, targets: [{label, model?, params?, prompt?: {name, version\|label}}], metrics: [{name, config?}], repetitions?, concurrency?, max_cost_usd?}`. Targets and the judge model are dry-routed before anything is stored; an unroutable model returns 400 naming the offending `param` | D |
 | `GET /projects/{pid}/eval-runs/{run_id}`: status, progress (`completed_pairs`/`total_pairs`), cost, targets | V |
 | `POST /projects/{pid}/eval-runs/{run_id}/cancel`: a queued run is cancelled immediately; a running run stops at the next check. 409 if already finished | D |
 | `GET /projects/{pid}/eval-runs/{run_id}/results?target_id&failed_only&limit&cursor` | V |
 | `GET /projects/{pid}/eval-runs/{run_id}/report`: per-target aggregates with CIs, pairwise comparisons, limitations and methodology. Stored when the run finishes; computed live while it is running | V |
 
-### Experiments
+### Experiments (implemented, Phase 7)
+
+All paths are under `/admin/v1/orgs/{org_id}/projects/{pid}/experiments`.
 
 | Method & path | Role |
 |---|---|
-| `GET/POST /orgs/{org_id}/projects/{pid}/experiments` · `GET/PATCH .../{id}` | V/D |
-| `POST .../{id}/start` · `.../pause` · `.../complete` | D |
-| `GET .../{id}/results` (per-variant metrics, sample sizes, test statistics, verdict) | V |
+| `GET` · `POST` `{name, hypothesis?, assignment_unit (request\|end_user\|api_key), match: {model?, prompt?}, variants: [{name, weight (bp), model?, prompt_version?}], primary_metric, min_samples_per_variant?, alpha?, starts_at?, ends_at?}`. The first variant is the control; variant models are dry-routed when created. 409 `experiment_name_taken` | V / D |
+| `GET /{id}` · `PATCH /{id}` (draft or paused; variants only while draft) | V / D |
+| `POST /{id}/start` (re-validates; 409 `experiment_conflict` if another running experiment has the same match) · `POST /{id}/pause` · `POST /{id}/complete` (stores the final analysis) | D |
+| `GET /{id}/results`: per-variant n, error rate (Wilson CI), latency mean/p50/p95, cost, feedback; comparisons with the control per metric; `status` and `winner` on the primary metric; limitations. `final: false` (interim) until completed | V |
 
 ## 6. Versioning and compatibility
 

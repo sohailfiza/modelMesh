@@ -469,3 +469,32 @@ async def test_evaluation_is_tenant_isolated_and_role_checked(
         await client.get(f"/admin/v1/orgs/{acme.org_id}/metrics", headers=viewer.headers)
     ).json()
     assert {m["name"] for m in metrics} >= {"exact_match", "llm_judge", "semantic_similarity"}
+
+
+async def test_concurrent_version_creation_never_errors(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """Racing writers of the next version number get 201 or 409, never a 500."""
+    import asyncio
+
+    t = await create_tenant(app, client, "acme")
+    ds = await make_dataset(client, t, arithmetic_cases(2))
+    responses = await asyncio.gather(
+        *(
+            client.post(
+                f"{base(t)}/datasets/{ds}/versions",
+                json={"cases": arithmetic_cases(3 + i)},
+                headers=t.owner.headers,
+            )
+            for i in range(6)
+        )
+    )
+    statuses = [r.status_code for r in responses]
+    assert set(statuses) <= {201, 409}, [r.text for r in responses]
+    assert 201 in statuses
+    for r in responses:
+        if r.status_code == 409:
+            assert r.json()["error"]["code"] == "dataset_version_conflict"
+    detail = (await client.get(f"{base(t)}/datasets/{ds}", headers=t.owner.headers)).json()
+    numbers = [v["version"] for v in detail["versions"]]
+    assert len(numbers) == len(set(numbers)) == 1 + statuses.count(201)

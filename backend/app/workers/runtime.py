@@ -16,6 +16,7 @@ from app.core.settings import Settings
 from app.database.session import Database
 from app.evaluation.executor import EvaluationExecutor
 from app.evaluation.runs import JOB_KIND as EVAL_JOB
+from app.experiments.service import complete_expired
 from app.gateway.container import Gateway, build_gateway
 from app.observability.logging import get_logger
 from app.observability.metrics import CACHE_STORE_ROWS_EXPIRED
@@ -39,11 +40,19 @@ def build_handlers(db: Database, gateway: Gateway) -> Mapping[str, Handler]:
     async def purge_cache(job: ClaimedJob) -> None:
         CACHE_STORE_ROWS_EXPIRED.inc(await SemanticCache(db.sessionmaker).delete_expired())
 
+    async def expire_experiments(job: ClaimedJob) -> None:
+        async with db.sessionmaker() as session:
+            completed = await complete_expired(session, gateway.chat)
+        if completed:
+            gateway.experiments.invalidate()
+            log.info("experiments_completed_at_end", count=completed)
+
     return {
         EVAL_JOB: executor.handle,
         "budget.reap": reap,
         "budget.reconcile": reconcile,
         "cache.purge_expired": purge_cache,
+        "experiments.complete_expired": expire_experiments,
     }
 
 
@@ -54,6 +63,7 @@ def recurring_jobs(settings: Settings) -> list[Recurring]:
         Recurring("budget.reap", settings.budget_reaper_interval_s),
         Recurring("budget.reconcile", settings.budget_reconcile_interval_s),
         Recurring("cache.purge_expired", settings.cache_purge_interval_s),
+        Recurring("experiments.complete_expired", settings.experiment_expiry_interval_s),
     ]
 
 

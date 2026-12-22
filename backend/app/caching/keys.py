@@ -1,7 +1,8 @@
 """Cache keys (LLD §8.2-8.3).
 
-- ``namespace`` scopes entries to tenant, project, requested model, routing policy version and
-  the org/project cache generations (bumping a generation invalidates in O(1)).
+- ``namespace`` scopes entries to tenant, project, requested model, routing policy version, the
+  prompt version (when the request used a managed prompt) and the org/project cache
+  generations (bumping a generation invalidates in O(1)).
 - ``exact_key`` covers the whole request: messages and every generation parameter.
 - ``context_hash`` covers everything *except* the final user message, which is the only part the
   semantic cache compares approximately.
@@ -42,6 +43,7 @@ def namespace(
     policy_version: int,
     strategy: str,
     generations: tuple[int, int],
+    prompt_version_id: uuid.UUID | None = None,
 ) -> bytes:
     return _digest(
         [
@@ -51,7 +53,7 @@ def namespace(
             str(policy_id),
             policy_version,
             strategy,
-            None,  # prompt_version_id (Phase 7)
+            str(prompt_version_id) if prompt_version_id is not None else None,
             list(generations),
         ]
     )

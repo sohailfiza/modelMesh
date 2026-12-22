@@ -48,3 +48,13 @@ class ApiKeyPrincipal:
 
     def has_scope(self, scope: ApiKeyScope) -> bool:
         return scope.value in self.scopes
+
+    @classmethod
+    def internal(cls, organization_id: uuid.UUID, project_id: uuid.UUID) -> ApiKeyPrincipal:
+        """A project principal for platform-initiated calls (evaluation runs, prompt tests)."""
+        return cls(
+            api_key_id=None,
+            organization_id=organization_id,
+            project_id=project_id,
+            scopes=frozenset({ApiKeyScope.CHAT.value}),
+        )

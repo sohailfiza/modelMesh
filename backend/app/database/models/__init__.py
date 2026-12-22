@@ -11,8 +11,15 @@ from app.database.models.evaluation import (
     EvaluationRun,
     EvaluationRunTarget,
 )
+from app.database.models.experiments import (
+    Experiment,
+    ExperimentAssignment,
+    ExperimentVariant,
+    RequestFeedback,
+)
 from app.database.models.jobs import Job
 from app.database.models.policies import AccessPolicy, RoutingPolicy
+from app.database.models.prompts import Prompt, PromptLabel, PromptVersion
 from app.database.models.requests import RequestAttempt, RequestLog
 from app.database.models.tenancy import (
     ApiKey,
@@ -43,6 +50,9 @@ __all__ = [
     "EvaluationResult",
     "EvaluationRun",
     "EvaluationRunTarget",
+    "Experiment",
+    "ExperimentAssignment",
+    "ExperimentVariant",
     "Job",
     "LLMModel",
     "LimitPolicy",
@@ -50,9 +60,13 @@ __all__ = [
     "ModelPricing",
     "Organization",
     "Project",
+    "Prompt",
+    "PromptLabel",
+    "PromptVersion",
     "Provider",
     "RefreshToken",
     "RequestAttempt",
+    "RequestFeedback",
     "RequestLog",
     "RoutingPolicy",
     "SemanticCacheEntry",
@@ -80,6 +94,13 @@ TENANT_SCOPED_TABLES = frozenset(
         "evaluation_runs",
         "evaluation_run_targets",
         "evaluation_results",
+        "prompts",
+        "prompt_versions",
+        "prompt_labels",
+        "experiments",
+        "experiment_variants",
+        "experiment_assignments",
+        "request_feedback",
     }
 )
 # Tables with a nullable organization_id: NULL = platform-wide row, otherwise tenant-owned.

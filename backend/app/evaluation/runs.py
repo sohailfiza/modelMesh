@@ -19,16 +19,26 @@ from app.database.models import (
     EvaluationResult,
     EvaluationRun,
     EvaluationRunTarget,
+    Prompt,
+    PromptLabel,
+    PromptVersion,
 )
 from app.evaluation.datasets import DatasetService
 from app.evaluation.metrics import MetricConfigError, get_metric
 from app.evaluation.report import ResultRow, TargetInfo, build_report
-from app.evaluation.schemas import CaseInput, ResultOut, RunCreate, RunOut, TargetOut
+from app.evaluation.schemas import (
+    CaseInput,
+    ResultOut,
+    RunCreate,
+    RunOut,
+    TargetOut,
+    TargetPrompt,
+)
 from app.gateway.schemas import GatewayChatRequest
 from app.gateway.service import ChatCompletionService
 from app.tenants.organizations import require_role
 from app.tenants.principals import ApiKeyPrincipal, OrgAccess
-from app.tenants.rbac import ApiKeyScope, Role
+from app.tenants.rbac import Role
 from app.workers.queue import JobQueue
 
 JOB_KIND = "evaluation.run"
@@ -40,19 +50,21 @@ def job_dedupe_key(run_id: uuid.UUID) -> str:
 
 
 def internal_principal(organization_id: uuid.UUID, project_id: uuid.UUID) -> ApiKeyPrincipal:
-    return ApiKeyPrincipal(
-        api_key_id=None,
-        organization_id=organization_id,
-        project_id=project_id,
-        scopes=frozenset({ApiKeyScope.CHAT.value}),
-    )
+    return ApiKeyPrincipal.internal(organization_id, project_id)
 
 
 def chat_body(
-    model: str, messages: list[dict[str, Any]], params: dict[str, Any], metadata: dict[str, Any]
+    model: str,
+    messages: list[dict[str, Any]],
+    params: dict[str, Any],
+    metadata: dict[str, Any],
+    prompt: dict[str, Any] | None = None,
 ) -> GatewayChatRequest:
+    options: dict[str, Any] = {"metadata": metadata}
+    if prompt is not None:
+        options["prompt"] = prompt
     return GatewayChatRequest.model_validate(
-        {"model": model, "messages": messages, **params, "modelmesh": {"metadata": metadata}}
+        {"model": model, "messages": messages, **params, "modelmesh": options}
     )
 
 
@@ -142,6 +154,37 @@ class RunService:
                 f"{param}: {err.message}", code=err.code, param=param
             ) from err
 
+    async def _target_prompt(
+        self, access: OrgAccess, project_id: uuid.UUID, ref: TargetPrompt, param: str
+    ) -> PromptVersion:
+        """The exact version a target will render (a label is pinned now)."""
+        stmt = (
+            select(PromptVersion)
+            .join(Prompt, Prompt.id == PromptVersion.prompt_id)
+            .where(
+                Prompt.organization_id == access.organization_id,
+                Prompt.project_id == project_id,
+                Prompt.name == ref.name,
+            )
+        )
+        if ref.version is not None:
+            stmt = stmt.where(PromptVersion.version == ref.version)
+        else:
+            stmt = stmt.join(PromptLabel, PromptLabel.prompt_version_id == PromptVersion.id).where(
+                PromptLabel.label == (ref.label or "production")
+            )
+        found = await self.session.scalar(stmt)
+        if found is None:
+            which = (
+                f"version {ref.version}" if ref.version else f"label '{ref.label or 'production'}'"
+            )
+            raise InvalidRequestError(
+                f"{param}: prompt '{ref.name}' {which} not found.",
+                code="prompt_not_found",
+                param=param,
+            )
+        return found
+
     async def create(self, access: OrgAccess, project_id: uuid.UUID, body: RunCreate) -> RunOut:
         require_role(access, Role.DEVELOPER)
         datasets = DatasetService(self.session)
@@ -157,7 +200,16 @@ class RunService:
         sample = [
             m.model_dump(mode="json", exclude_none=True)
             for m in CaseInput.model_validate(first or {"prompt": "x"}).to_messages()
-        ]
+        ] or [{"role": "user", "content": "x"}]
+        variables_only = await self.session.scalar(
+            select(func.count())
+            .select_from(EvaluationCase)
+            .where(
+                EvaluationCase.dataset_version_id == version.id,
+                ~EvaluationCase.input.has_key("messages"),
+                ~EvaluationCase.input.has_key("prompt"),
+            )
+        )
         principal = internal_principal(access.organization_id, project_id)
         metrics: list[dict[str, Any]] = []
         for i, m in enumerate(body.metrics):
@@ -176,14 +228,33 @@ class RunService:
                     f"metrics[{i}].config.model",
                 )
             metrics.append({"name": metric.name, "config": dumped})
+        resolved: list[tuple[str, PromptVersion | None]] = []
         for i, t in enumerate(body.targets):
+            pv = (
+                await self._target_prompt(access, project_id, t.prompt, f"targets[{i}].prompt")
+                if t.prompt is not None
+                else None
+            )
+            model = t.model or (pv.default_model if pv is not None else None)
+            if model is None:
+                raise InvalidRequestError(
+                    f"targets[{i}]: no model given and the prompt version has no default model.",
+                    param=f"targets[{i}].model",
+                )
+            if pv is None and variables_only:
+                raise InvalidRequestError(
+                    f"targets[{i}]: {variables_only} case(s) contain only variables, which "
+                    "needs a target with a prompt.",
+                    param=f"targets[{i}].prompt",
+                )
             await self._route_check(
                 principal,
-                t.model,
+                model,
                 sample,
                 t.params.model_dump(mode="json", exclude_none=True),
                 f"targets[{i}]",
             )
+            resolved.append((model, pv))
 
         run = EvaluationRun(
             id=uuid7(),
@@ -204,7 +275,7 @@ class RunService:
         )
         self.session.add(run)
         await self.session.flush()
-        for i, t in enumerate(body.targets):
+        for i, (t, (model, pv)) in enumerate(zip(body.targets, resolved, strict=True)):
             self.session.add(
                 EvaluationRunTarget(
                     id=uuid7(),
@@ -212,7 +283,8 @@ class RunService:
                     run_id=run.id,
                     label=t.label,
                     ordinal=i,
-                    model=t.model,
+                    model=model,
+                    prompt_version_id=pv.id if pv is not None else None,
                     params=t.params.model_dump(mode="json", exclude_none=True),
                 )
             )

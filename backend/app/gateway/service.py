@@ -1,9 +1,10 @@
 """Chat completion orchestration (LLD §9).
 
-validate -> idempotency -> route -> rate limits -> response cache (a hit returns here, with no
-provider call, usage or budget reservation) -> execute (budget reservation per candidate, retry /
-breaker / fallback) -> usage & cost -> settle limits and budget -> request log -> cache store ->
-respond. Prompt rendering and experiments (Phase 7) slot in before routing.
+validate -> resolve prompt -> assign experiment -> render prompt -> idempotency -> route -> rate
+limits -> response cache (a hit returns here, with no provider call, usage or budget
+reservation) -> execute (budget reservation per candidate, retry / breaker / fallback) -> usage &
+cost -> settle limits and budget -> request log (with the experiment assignment) -> cache store
+-> respond.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from app.core.errors import (
     PermissionDeniedError,
 )
 from app.core.settings import Settings
+from app.experiments.assign import Assignment, ExperimentAssigner
 from app.gateway.admission import AdmissionControl, BudgetSession
 from app.gateway.errors import execution_error
 from app.gateway.idempotency import IdempotencyStore, StoredResponse, fingerprint
@@ -45,7 +47,7 @@ from app.gateway.responses import (
     sse,
     usage_body,
 )
-from app.gateway.schemas import GatewayChatRequest
+from app.gateway.schemas import GatewayChatRequest, GenerationParams
 from app.observability.logging import get_logger
 from app.observability.metrics import (
     BUDGET_THRESHOLD_CROSSINGS,
@@ -56,6 +58,8 @@ from app.observability.metrics import (
     ROUTING_REJECTIONS,
     TOKENS,
 )
+from app.prompts.render import RenderError, render
+from app.prompts.resolver import PromptResolver, ResolvedPrompt
 from app.providers.errors import ProviderError
 from app.providers.schemas import (
     Capability,
@@ -127,6 +131,8 @@ class _Prepared:
     budget: BudgetSession | None = None
     cache: CacheLookup | None = None
     settled: bool = False
+    prompt: ResolvedPrompt | None = None
+    assignment: Assignment | None = None
 
 
 def required_capabilities(body: GatewayChatRequest, canonical: ChatRequest) -> frozenset[str]:
@@ -187,6 +193,8 @@ class ChatCompletionService:
         idempotency: IdempotencyStore,
         admission: AdmissionControl,
         cache: ResponseCache | None = None,
+        prompts: PromptResolver | None = None,
+        experiments: ExperimentAssigner | None = None,
     ) -> None:
         self._settings = settings
         self._catalog = catalog
@@ -197,10 +205,69 @@ class ChatCompletionService:
         self._idempotency = idempotency
         self._admission = admission
         self._cache = cache
+        self._prompts = prompts
+        self._experiments = experiments
 
     # --- shared preparation ---------------------------------------------------------------
 
-    def _begin(self, body: GatewayChatRequest, ctx: GatewayContext) -> _Prepared:
+    async def _resolve(
+        self, body: GatewayChatRequest, ctx: GatewayContext
+    ) -> tuple[GatewayChatRequest, str, ResolvedPrompt | None, Assignment | None]:
+        """Applies ``modelmesh.prompt`` and experiment assignment. Returns the effective body
+        (rendered messages, prompt defaults, variant model), the model the client asked for, the
+        prompt version used and the experiment assignment."""
+        p = ctx.principal
+        ref = body.options.prompt
+        prompt: ResolvedPrompt | None = None
+        if ref is not None:
+            if self._prompts is None:
+                raise InvalidRequestError("Prompt management is not enabled.", param="modelmesh")
+            prompt = await self._prompts.resolve(
+                p.organization_id,
+                p.project_id,
+                ref,
+                allow_unpublished=ctx.source != "gateway",
+            )
+        requested = body.model or (prompt.default_model if prompt is not None else None)
+        if requested is None:
+            raise InvalidRequestError(
+                "model is required: the prompt version has no default model.", param="model"
+            )
+
+        assignment: Assignment | None = None
+        if ctx.source == "gateway" and self._experiments is not None:
+            assignment = await self._experiments.assign(
+                p,
+                requested_model=requested,
+                prompt_name=ref.name if ref is not None else None,
+                end_user=body.user,
+                request_id=ctx.request_id,
+            )
+        model = requested
+        if assignment is not None:
+            v = assignment.variant
+            if v.prompt_version_id is not None and ref is not None and self._prompts is not None:
+                prompt = await self._prompts.by_id(
+                    p.organization_id, p.project_id, v.prompt_version_id
+                )
+            model = v.model or model
+
+        update: dict[str, Any] = {"model": model}
+        if prompt is not None:
+            assert ref is not None
+            try:
+                rendered = render(prompt.template, prompt.variables, ref.variables)
+            except RenderError as exc:
+                raise InvalidRequestError(
+                    f"Prompt '{prompt.name}' version {prompt.version}: {exc}",
+                    code="prompt_render_failed",
+                    param=exc.param,
+                ) from exc
+            update["messages"] = [*rendered, *body.messages]
+            update.update(_prompt_defaults(body, prompt.default_params))
+        return body.model_copy(update=update), requested, prompt, assignment
+
+    async def _begin(self, body: GatewayChatRequest, ctx: GatewayContext) -> _Prepared:
         p = ctx.principal
         options = body.options
         if options.debug and not p.has_scope(ApiKeyScope.DEBUG):
@@ -208,26 +275,31 @@ class ChatCompletionService:
                 "modelmesh.debug requires an API key with the 'debug' scope.",
                 code="scope_missing",
             )
-        canonical = body.to_canonical()
+        effective, requested, prompt, assignment = await self._resolve(body, ctx)
+        canonical = effective.to_canonical()
         return _Prepared(
-            body=body,
+            body=effective,
             ctx=ctx,
             canonical=canonical,
             est_input_tokens=estimate_input_tokens(canonical),
             started=time.monotonic(),
             verbose_route=options.debug,
+            prompt=prompt,
+            assignment=assignment,
             entry=RequestLogEntry(
                 id=ctx.request_id,
                 organization_id=p.organization_id,
                 project_id=p.project_id,
                 api_key_id=p.api_key_id,
                 endpoint=ENDPOINT,
-                requested_model=body.model,
+                requested_model=requested,
                 stream=body.stream,
                 source=ctx.source,
                 client_request_id=ctx.client_request_id,
                 end_user=body.user,
                 metadata=dict(options.metadata or {}),
+                prompt_version_id=prompt.version_id if prompt is not None else None,
+                assignment=assignment,
             ),
         )
 
@@ -243,7 +315,7 @@ class ChatCompletionService:
         tenant = await self._policies.get(principal.organization_id, principal.project_id)
         return await self._router.route(
             RoutingRequest(
-                requested_model=body.model,
+                requested_model=body.model_name,
                 required_capabilities=required_capabilities(body, canonical),
                 est_input_tokens=estimate_input_tokens(canonical),
                 max_output_tokens=body.output_limit,
@@ -265,8 +337,11 @@ class ChatCompletionService:
         self, body: GatewayChatRequest, principal: ApiKeyPrincipal
     ) -> RoutingDecision:
         """The routing decision for ``body`` without calling a provider or recording anything.
-        Raises the same errors as a real request (unknown model, access denied, no candidate)."""
-        return await self._decide(body, body.to_canonical(), principal, uuid.uuid4())
+        Raises the same errors as a real request (unknown model, access denied, no candidate).
+        A prompt reference is resolved and rendered first (unpublished versions allowed)."""
+        ctx = GatewayContext(principal=principal, request_id=uuid.uuid4(), source="evaluation")
+        effective, _, _, _ = await self._resolve(body, ctx)
+        return await self._decide(effective, effective.to_canonical(), principal, ctx.request_id)
 
     async def _route(self, prep: _Prepared) -> RoutingDecision:
         decision = await self._decide(
@@ -310,7 +385,12 @@ class ChatCompletionService:
         if self._cache is None:
             return None
         assert prep.decision is not None
-        lookup = await self._cache.lookup(prep.body, prep.ctx.principal, prep.decision)
+        lookup = await self._cache.lookup(
+            prep.body,
+            prep.ctx.principal,
+            prep.decision,
+            prompt_version_id=prep.prompt.version_id if prep.prompt is not None else None,
+        )
         prep.cache = lookup
         e = prep.entry
         e.cache_result = lookup.result
@@ -336,7 +416,7 @@ class ChatCompletionService:
         await self._cache.store(
             prep.cache,
             principal=prep.ctx.principal,
-            requested_model=prep.body.model,
+            requested_model=prep.body.model_name,
             model=cand.model,
             value=CachedResponse(
                 content=content,
@@ -373,6 +453,7 @@ class ChatCompletionService:
             "usage_source": None,
             "route": prep.decision.to_dict(verbose=prep.verbose_route),
             **self._cache_block(prep, hit),
+            **self._context_block(prep),
         }
 
     def _hit_headers(self, prep: _Prepared, cand: Candidate) -> dict[str, str]:
@@ -384,6 +465,7 @@ class ChatCompletionService:
             "X-ModelMesh-Attempts": "0",
             "X-ModelMesh-Route": _route_header(prep.decision),
             "X-ModelMesh-Cache": str(prep.cache.result),
+            **self._context_headers(prep),
         }
 
     def _execution_error(self, prep: _Prepared, exc: ExecutionFailedError) -> AppError:
@@ -418,7 +500,34 @@ class ChatCompletionService:
             "usage_source": usage.source,
             "route": prep.decision.to_dict(verbose=prep.verbose_route),
             **self._cache_block(prep),
+            **self._context_block(prep),
         }
+
+    @staticmethod
+    def _context_block(prep: _Prepared) -> dict[str, Any]:
+        block: dict[str, Any] = {}
+        if prep.prompt is not None:
+            block["prompt"] = {
+                "name": prep.prompt.name,
+                "version": prep.prompt.version,
+                "version_id": str(prep.prompt.version_id),
+            }
+        if prep.assignment is not None:
+            block["experiment"] = {
+                "id": str(prep.assignment.experiment_id),
+                "variant": prep.assignment.variant.name,
+            }
+        return block
+
+    @staticmethod
+    def _context_headers(prep: _Prepared) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if prep.prompt is not None:
+            headers["X-ModelMesh-Prompt"] = f"{prep.prompt.name}@{prep.prompt.version}"
+        if prep.assignment is not None:
+            a = prep.assignment
+            headers["X-ModelMesh-Experiment"] = f"{a.experiment_id}; variant={a.variant.name}"
+        return headers
 
     def _headers(self, prep: _Prepared, cand: Candidate, attempts: int) -> dict[str, str]:
         assert prep.decision is not None
@@ -433,6 +542,7 @@ class ChatCompletionService:
             headers["X-ModelMesh-Budget-Warning"] = warning
         if prep.entry.cache_result is not None:
             headers["X-ModelMesh-Cache"] = prep.entry.cache_result
+        headers.update(self._context_headers(prep))
         return headers
 
     def _record_usage(self, prep: _Prepared, cand: Candidate, usage: Usage) -> Decimal | None:
@@ -551,7 +661,7 @@ class ChatCompletionService:
     # --- non-streaming --------------------------------------------------------------------
 
     async def complete(self, body: GatewayChatRequest, ctx: GatewayContext) -> GatewayResponse:
-        prep = self._begin(body, ctx)
+        prep = await self._begin(body, ctx)
         p = ctx.principal
         fp = fingerprint(body.model_dump(mode="json", exclude_none=True))
         if ctx.idempotency_key:
@@ -566,7 +676,7 @@ class ChatCompletionService:
             decision = await self._route(prep)
             if ctx.source == "gateway":
                 await self._admit_limits(prep)
-                cached = await self._cache_lookup(prep)
+                cached = await self._cache_lookup(prep) if prep.assignment is None else None
                 if cached is not None:
                     return await self._complete_from_cache(prep, fp, *cached)
             await self._open_budget(prep)
@@ -660,11 +770,13 @@ class ChatCompletionService:
                 "Idempotency-Key is not supported for streaming requests.",
                 code="idempotency_not_supported",
             )
-        prep = self._begin(body, ctx)
+        prep = await self._begin(body, ctx)
         try:
             decision = await self._route(prep)
             await self._admit_limits(prep)
-            cached = await self._cache_lookup(prep)
+            # Experiment traffic always reaches the model: a cache hit would hide the variant's
+            # latency and cost, which are what the experiment measures.
+            cached = await self._cache_lookup(prep) if prep.assignment is None else None
             if cached is not None:
                 return await self._stream_from_cache(prep, *cached)
             await self._open_budget(prep)
@@ -802,6 +914,19 @@ class ChatCompletionService:
                     prep.entry.status = "cancelled"
                     prep.entry.http_status = 499
                 await self._finish(prep, error=app_error)
+
+
+def _prompt_defaults(body: GatewayChatRequest, defaults: GenerationParams) -> dict[str, Any]:
+    """The prompt version's default parameters for every one the request leaves unset."""
+    out: dict[str, Any] = {}
+    for name in GenerationParams.model_fields:
+        value = getattr(defaults, name)
+        if value is None or getattr(body, name) is not None:
+            continue
+        if name == "max_tokens" and body.max_completion_tokens is not None:
+            continue
+        out[name] = value
+    return out
 
 
 def _model_ref(prep: _Prepared, model_id: uuid.UUID) -> str:

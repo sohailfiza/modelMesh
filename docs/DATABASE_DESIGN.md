@@ -244,26 +244,45 @@ never stored in `requests`.
 - Failed attempts that a provider still billed (reported usage on error, or `possibly_billed`)
   produce usage rows too, so spend is not under-counted.
 
-**request_feedback**: `request_id PK FK`, `organization_id`, `score numeric`, `label text`,
-`comment text` (≤ 2 KB), `created_at`.
+**request_feedback** (migration 0006, implemented): `request_id PK FK requests CASCADE`,
+`organization_id`, `project_id`, `score numeric(4,3) NULL` (0–1), `label NULL`, `comment NULL`
+(≤ 2,048 chars), timestamps.
+- `CHECK(score IS NOT NULL OR label IS NOT NULL)`. One row per request; a later submission
+  replaces it.
 
-### 3.6 Prompts
+**requests.prompt_version_id** (migration 0006): `FK prompt_versions SET NULL`, with a partial
+index `WHERE prompt_version_id IS NOT NULL`.
 
-**prompts**: `id`, `organization_id`, `project_id FK`, `name`, `description`, `tags text[]`,
-`archived_at`, timestamps.
+### 3.6 Prompts (migration 0006, implemented)
+
+**prompts**: `id`, `organization_id`, `project_id FK CASCADE`, `name`, `description`,
+`tags varchar[]`, `archived_at` (soft archive: hidden from listings; existing versions keep
+working), timestamps.
 - `UNIQUE(project_id, name)`.
 
-**prompt_versions**: `id`, `organization_id`, `prompt_id FK`, `version int`, `template jsonb`
-(message list), `variables jsonb` (JSON Schema of variables), `default_model`, `default_params
-jsonb`, `status CHECK IN ('draft','published','archived')`, `published_at`, `created_by`,
-`changelog`, `created_at`.
+**prompt_versions**: `id`, `organization_id`, `prompt_id FK CASCADE`, `version int`, `template
+jsonb` (message list), `variables jsonb` (JSON Schema of the variables), `default_model`,
+`default_params jsonb`, `status CHECK IN ('draft','published','archived')`, `published_at`,
+`changelog`, `created_by`, timestamps.
 - `UNIQUE(prompt_id, version)`.
-- A trigger `prompt_versions_immutable` raises on UPDATE of `template`, `variables`,
-  `default_model` or `default_params` when `published_at IS NOT NULL`.
+- `CHECK((status = 'draft') = (published_at IS NULL))`.
+- The `prompt_versions_immutable` trigger (function `mm_prompt_version_guard()`) rejects, once
+  `published_at` is set, any UPDATE of `template`, `variables`, `default_model`,
+  `default_params`, `version`, `prompt_id` or `published_at`. Only status changes
+  (published ⇄ archived) remain possible.
 
-**prompt_labels**: `prompt_id FK`, `label` (`production`, `staging`, ...), `prompt_version_id FK`,
+**prompt_labels**: `prompt_id FK CASCADE`, `label`, `organization_id`, `prompt_version_id FK`,
 `updated_by`, `updated_at`.
 - `PK(prompt_id, label)`.
+
+**Foreign keys to versions use NO ACTION, not RESTRICT.** This applies to
+`prompt_labels.prompt_version_id`, `experiment_variants.prompt_version_id`,
+`evaluation_run_targets.prompt_version_id` and `evaluation_runs.dataset_version_id` (changed
+from RESTRICT in 0006).
+- A referenced version still cannot be deleted on its own.
+- NO ACTION is checked at the end of the statement. A project or organization delete, which
+  cascades to both the version and the rows referencing it, therefore succeeds. RESTRICT is
+  checked immediately and can fail inside such a cascade.
 
 ### 3.7 Evaluation (migration 0005, implemented)
 
@@ -304,22 +323,28 @@ prompt version, rubric hash), timestamps.
 - `UNIQUE(run_id, target_id, case_id, repetition)`. This constraint is what makes resume
   idempotent.
 
-### 3.8 Experiments
+### 3.8 Experiments (migration 0006, implemented)
 
-**experiments**: `id`, `organization_id`, `project_id FK`, `name`, `hypothesis`, `status CHECK IN
-('draft','running','paused','completed')`, `assignment_unit CHECK IN
-('request','end_user','api_key')`, `match jsonb` (which requests are eligible, e.g. `model alias =
-"default"`), `primary_metric`, `min_samples_per_variant`, `alpha`, `starts_at`, `ends_at`,
-`result jsonb`, timestamps.
-- A partial unique index allows one running experiment per `(project_id, match->>'alias')`.
+**experiments**: `id`, `organization_id`, `project_id FK CASCADE`, `name`, `hypothesis`,
+`status CHECK IN ('draft','running','paused','completed')`, `assignment_unit CHECK IN
+('request','end_user','api_key')`, `match_model NULL`, `match_prompt NULL` (at least one set),
+`match_key` (canonical form of the match), `primary_metric CHECK IN
+('error_rate','latency_ms','cost_usd','feedback_score')`, `min_samples_per_variant` (default
+200), `alpha numeric(4,3)` (default 0.05), `starts_at`, `ends_at`, `started_at`,
+`completed_at`, `result jsonb` (final analysis), `created_by`, timestamps.
+- `UNIQUE(project_id, name)`.
+- Partial unique index `uq_experiments_running_match` on `(project_id, match_key) WHERE status =
+  'running'`.
 
-**experiment_variants**: `id`, `experiment_id FK`, `name`, `weight int` (basis points, summing to
-10000), `model_ref NULL`, `routing_policy_id NULL`, `prompt_version_id NULL`.
-- `UNIQUE(experiment_id, name)`.
+**experiment_variants**: `id`, `organization_id`, `experiment_id FK CASCADE`, `name`, `ordinal`
+(0 = control), `weight int` (basis points, 0–10,000, summing to 10,000), `model NULL`,
+`prompt_version_id FK NULL`, `created_at`.
+- `UNIQUE(experiment_id, name)`, `UNIQUE(experiment_id, ordinal)`.
 
-**experiment_assignments**: `request_id PK FK`, `experiment_id FK`, `variant_id FK`, `unit_id`,
-`bucket int`, `created_at`.
+**experiment_assignments**: `request_id PK FK requests CASCADE`, `organization_id`,
+`experiment_id FK CASCADE`, `variant_id FK CASCADE`, `unit_id`, `bucket int`, `created_at`.
 - Index on `(experiment_id, variant_id, created_at)`.
+- Written in the same transaction as the request row.
 
 ### 3.9 Caching, jobs, audit
 

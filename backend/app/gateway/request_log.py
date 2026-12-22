@@ -23,10 +23,12 @@ from app.core.time import utcnow
 from app.database.models import (
     BudgetAlert,
     BudgetReservation,
+    ExperimentAssignment,
     RequestAttempt,
     RequestLog,
     UsageRecord,
 )
+from app.experiments.assign import Assignment
 from app.observability.logging import get_logger
 from app.observability.metrics import REQUEST_LOG_FAILURES
 from app.reliability.executor import AttemptRecord
@@ -63,6 +65,8 @@ class RequestLogEntry:
     client_request_id: str | None = None
     end_user: str | None = None
     routing_policy_id: uuid.UUID | None = None
+    prompt_version_id: uuid.UUID | None = None
+    assignment: Assignment | None = None
     final_provider: str | None = None
     final_model_id: uuid.UUID | None = None
     error_type: str | None = None
@@ -104,6 +108,7 @@ class RequestLogWriter:
                         endpoint=e.endpoint,
                         requested_model=e.requested_model,
                         routing_policy_id=e.routing_policy_id,
+                        prompt_version_id=e.prompt_version_id,
                         final_provider=e.final_provider,
                         final_model_id=e.final_model_id,
                         status=e.status,
@@ -128,6 +133,17 @@ class RequestLogWriter:
                     )
                 )
                 await session.flush()  # parent row before attempts (no ORM relationship)
+                if e.assignment is not None:
+                    session.add(
+                        ExperimentAssignment(
+                            request_id=e.id,
+                            organization_id=e.organization_id,
+                            experiment_id=e.assignment.experiment_id,
+                            variant_id=e.assignment.variant.id,
+                            unit_id=e.assignment.unit_id[:256],
+                            bucket=e.assignment.bucket,
+                        )
+                    )
                 session.add_all(
                     RequestAttempt(
                         id=a.id,

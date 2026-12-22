@@ -15,8 +15,8 @@ code, so evaluation spend is visible and limited like any other spend.
 |---|---|
 | Dataset | A named collection in a project, for example "support-faq". |
 | Dataset version | An immutable snapshot of cases. Changing cases creates version N+1. A database trigger rejects updates. |
-| Case | `input` (a `messages` list, or a `prompt` shorthand for a single user message), an optional `reference` (expected answer) and `metadata`. |
-| Target | A label, a model (a model ref, a bare name, or a routing-policy alias), and generation params (`temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `response_format`). |
+| Case | `input` (a `messages` list, a `prompt` shorthand for a single user message, or `variables` for prompt targets, optionally with `messages`), an optional `reference` (expected answer) and `metadata`. |
+| Target | A label, a model (a model ref, a bare name, or a routing-policy alias), and generation params (`temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `response_format`). Optionally a managed `prompt` (`{name, version \| label}`, see [Prompts and experiments](PROMPTS_AND_EXPERIMENTS.md)): every case's `variables` are rendered into it. A label is pinned to a version when the run is created; the model defaults to the version's `default_model`. |
 | Run | One dataset version × targets × repetitions, scored by a set of metrics. |
 | Pair | One (case, target, repetition). Each pair produces exactly one result row. |
 
@@ -189,6 +189,23 @@ Example run request:
 }
 ```
 
+Comparing two prompt versions on the same model:
+
+```json
+{
+  "name": "summarizer v3 vs v4",
+  "dataset_id": "0193...",
+  "targets": [
+    {"label": "v3", "prompt": {"name": "summarizer", "version": 3}},
+    {"label": "v4", "prompt": {"name": "summarizer", "version": 4}}
+  ],
+  "metrics": [{"name": "llm_judge", "config": {"model": "mock/judge", "criteria": "Faithful?"}}]
+}
+```
+
+with cases such as `{"input": {"variables": {"text": "..."}}, "reference": "..."}`. A run whose
+cases contain only variables is refused unless every target has a prompt.
+
 Real-provider runs need configured provider keys and cost money. The test suite only uses
 mock models.
 
@@ -200,7 +217,8 @@ mock models.
   - `--once` runs a single job and exits.
 - **Recurring jobs** are scheduled by every worker without a leader, using a dedupe key. A job
   of a kind is enqueued only if none is pending or running and none finished within its
-  interval: `budget.reap` (30 s), `budget.reconcile` (5 min), `cache.purge_expired` (10 min).
+  interval: `budget.reap` (30 s), `budget.reconcile` (5 min), `cache.purge_expired` (10 min),
+  `experiments.complete_expired` (60 s).
   In Compose the API's in-process maintenance loop is turned off.
 - **Metrics:** `mm_jobs_processed_total{kind,outcome}`, `mm_job_duration_seconds{kind}`,
   `mm_eval_results_total{outcome}`. These are served by the worker's own metrics port, not by

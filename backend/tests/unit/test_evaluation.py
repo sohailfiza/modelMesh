@@ -382,9 +382,19 @@ def test_run_create_validation() -> None:
         RunCreate.model_validate({**base, "targets": base["targets"] * 2})
     with pytest.raises(ValueError, match="once"):
         RunCreate.model_validate({**base, "metrics": base["metrics"] * 2})
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(ValueError, match="'messages', 'prompt' or 'variables'"):
         CaseIn.model_validate({"input": {}})
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(ValueError, match="not both"):
         CaseIn.model_validate(
             {"input": {"prompt": "x", "messages": [{"role": "user", "content": "x"}]}}
         )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        CaseIn.model_validate({"input": {"prompt": "x", "variables": {"a": 1}}})
+    # Variables alone (for prompt targets), or variables with extra messages, are valid.
+    assert CaseIn.model_validate({"input": {"variables": {"a": 1}}}).input.to_messages() == []
+    with_messages = CaseIn.model_validate(
+        {"input": {"variables": {}, "messages": [{"role": "user", "content": "x"}]}}
+    )
+    assert len(with_messages.input.to_messages()) == 1
+    with pytest.raises(ValueError, match="model or a prompt"):
+        RunCreate.model_validate({**base, "targets": [{"label": "a"}]})

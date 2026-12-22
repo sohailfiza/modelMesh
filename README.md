@@ -12,7 +12,7 @@ Anthropic and Google Gemini. Planned capabilities:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phases 0–6 complete.** Implemented so far:
+> **Status: Phases 0–7 complete.** Implemented so far:
 > - auth, tenancy, RBAC and the audit log
 > - OpenAI, Anthropic and Gemini adapters (mock-tested; not yet run against the live APIs)
 > - the unified chat API with streaming
@@ -21,8 +21,10 @@ Anthropic and Google Gemini. Planned capabilities:
 > - exact (Redis) and semantic (pgvector + local embeddings) response caching
 > - the evaluation engine: versioned datasets, multi-model runs on a Postgres job queue,
 >   deterministic metrics, LLM-as-a-judge, and statistical comparison reports
+> - prompt management (immutable versions, labels and rollback, rendering in the gateway) and
+>   A/B experiments on live traffic with feedback and significance-checked results
 >
-> Experiments, prompt management, the dashboard and full tracing are not built yet. See
+> The dashboard and full tracing are not built yet. See
 > [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): only capabilities marked ✅
 > there exist.
 
@@ -56,7 +58,8 @@ vendor's pricing page (see [Cost accounting](docs/COST_ACCOUNTING.md)); more can
 with `POST /admin/v1/models`. Real requests are billed by the vendor.
 
 Evaluation runs are executed by the `worker` service (`make worker` runs one locally). See
-[Evaluation engine](docs/EVALUATION_ENGINE.md) for creating a dataset and comparing models.
+[Evaluation engine](docs/EVALUATION_ENGINE.md) for creating a dataset and comparing models, and
+[Prompts and experiments](docs/PROMPTS_AND_EXPERIMENTS.md) for managed prompts and A/B tests.
 
 See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop, tests and
 troubleshooting.
@@ -73,6 +76,8 @@ troubleshooting.
 - [Routing engine](docs/ROUTING_ENGINE.md): policies, filters, strategies, explanations
 - [Reliability](docs/RELIABILITY.md): retries, circuit breaker, fallback, streaming, idempotency
 - [Cost accounting](docs/COST_ACCOUNTING.md): pricing registry, usage records, rate limits, budgets, analytics
+- [Evaluation engine](docs/EVALUATION_ENGINE.md): datasets, runs, metrics, LLM-as-a-judge, statistics
+- [Prompts and experiments](docs/PROMPTS_AND_EXPERIMENTS.md): versions, labels, rendering, A/B tests, feedback
 - [Database design](docs/DATABASE_DESIGN.md): schema, ERD, isolation, transactions, retention
 - [API design](docs/API_DESIGN.md): gateway, admin and ops contracts
 - [Architecture decision records](docs/adr/README.md)

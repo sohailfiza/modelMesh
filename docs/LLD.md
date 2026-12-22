@@ -656,15 +656,20 @@ Authenticate → Validate → Idempotency → RenderPrompt → AssignExperiment 
   → Persist → CacheStore → Respond
 ```
 
-**Implemented (Phases 3–5):** `ChatCompletionService` (`app/gateway/service.py`) runs
-Authenticate → Validate → Idempotency → Route → Admit(rate limits) → CacheLookup →
-Admit(budget, per candidate) → Execute → usage and cost → Settle → Persist → CacheStore →
-Respond. Rate limits run before the cache lookup so that hits count against RPM and
-concurrency; the budget is opened only on a miss, because a hit costs nothing. RenderPrompt and
-AssignExperiment arrive in Phase 7. The steps are small methods on one service rather
-than separate step objects: with this few steps, one explicit method body is easier to follow,
-and the steps it delegates to (router, executor, request log, idempotency store) are each
-unit-tested on their own.
+**Implemented (Phases 3–7):** `ChatCompletionService` (`app/gateway/service.py`) runs
+Authenticate → Validate → ResolvePrompt → AssignExperiment → RenderPrompt → Idempotency → Route →
+Admit(rate limits) → CacheLookup → Admit(budget, per candidate) → Execute → usage and cost →
+Settle → Persist → CacheStore → Respond.
+
+- Rate limits run before the cache lookup so that hits count against RPM and concurrency. The
+  budget is opened only on a miss, because a hit costs nothing.
+- Experiment assignment runs before rendering because a variant may swap the prompt version.
+  Requests enrolled in an experiment skip the cache lookup and store: a hit would hide the
+  variant's latency and cost.
+- The steps are small methods on one service rather than separate step objects. With this few
+  steps, one explicit method body is easier to follow, and the steps it delegates to (router,
+  executor, request log, idempotency store, prompt resolver, experiment assigner) are each
+  tested on their own.
 
 - The object graph is built once per process by `gateway/container.py` and stored on
   `app.state.gateway`. There is no global state, and tests build their own graph.
@@ -678,38 +683,128 @@ unit-tested on their own.
 
 ## 10. Prompts
 
-Templates are message lists whose content can contain `{{ variable }}` placeholders. Rendering is a
-strict substitution with no expressions, loops or attribute access
-([ADR-0011](adr/0011-logic-free-prompt-templates.md)). Missing variables are rejected with 400, and
-undeclared variables are rejected too. Variable values are inserted as plain text and never
-re-parsed.
+**Implemented (Phase 7).** Code: `app/prompts/` (`render.py`, `resolver.py`, `service.py`).
+Usage guide: [PROMPTS_AND_EXPERIMENTS.md](PROMPTS_AND_EXPERIMENTS.md).
 
-Versions are `draft` until published. A published version is immutable: a DB trigger rejects
-UPDATE on content columns once `published_at` is set. Labels such as `production` and `staging` are
-mutable pointers, and rollback means moving a label to an older version, which writes an audit
-entry.
+**Templates** ([ADR-0011](adr/0011-logic-free-prompt-templates.md)):
+- A template is a list of `{role, content}` text messages with `{{ name }}` placeholders.
+- Variables are declared by a JSON Schema of `type: object`. Its `properties` are the allowed
+  names; a property's `default` fills a missing value.
+- When a version is written, every placeholder must be declared. Stray `{{`/`}}` is rejected
+  as a probable typo.
+- When rendering:
+  - undeclared variables, missing variables and schema violations all return 400
+    `prompt_render_failed`;
+  - substitution is a single `re.sub` pass, so inserted values are never re-scanned;
+  - non-string values are inserted as JSON.
+
+**Versions and labels:**
+- A version starts as `draft`, which can be edited. It is then `published`, after which a
+  `BEFORE UPDATE` trigger rejects any change to content, number or `published_at`.
+- A published version can later be `archived`, but not while a label points at it.
+- Labels (`production`, `staging`, ...) point only at published versions. Moving a label is
+  how a release or a rollback happens, and each move writes an audit entry with
+  `from_version` and `to_version`.
+
+**Gateway use** (`modelmesh.prompt: {name, version | label, variables}`):
+- The default label is `production`.
+- The rendered messages come first; the request's own `messages` are appended after them.
+- `model` may be omitted when the version has a `default_model`. Its `default_params` fill only
+  the parameters the request leaves unset.
+- Gateway traffic can use only published versions. Prompt tests and evaluation runs may use
+  drafts by number.
+- The version id is recorded on the `requests` row (`prompt_version_id`), returned in
+  `modelmesh.prompt`, and part of the cache namespace.
+
+**Caching in the resolver:**
+- Label lookups are cached per process for `PROMPT_CACHE_TTL_S` (default 5 s). The process
+  that moves a label invalidates its own cache immediately.
+- Published versions are immutable, so they are cached without expiry, up to 2,048 of them.
+  Drafts are never cached.
+
+**Prompt tests** (`POST .../versions/{v}/test`) run one request through `ChatCompletionService`
+with `source = prompt_test`. Routing, reliability, budgets and accounting apply; rate limits and
+the cache do not.
 
 ## 11. Experiments
 
+**Implemented (Phase 7).** Code: `app/experiments/` (`assign.py`, `analysis.py`,
+`service.py`, `feedback.py`).
+
 ```
 bucket  = int(sha256(f"{experiment_id}:{unit_id}").hexdigest()[:8], 16) % 10_000
-variant = first v where bucket < cumulative_weight(v) * 100
+variant = first v (by ordinal) where bucket < cumulative weight(v)     # weights in basis points
 ```
 
-`unit_id` is the end-user `user` field, the `api_key_id` or the `request_id`, depending on the
-experiment's `assignment_unit`. Assignments are written to `experiment_assignments` along with the
-request, which makes them reproducible and auditable.
+**Eligibility and assignment:**
+- An experiment matches requests by requested `model`, by managed prompt name, or by both. At
+  most one experiment may be running per `(project, match)`, enforced by a partial unique
+  index.
+- If several running experiments match a request (for example one on the model only and one on
+  model plus prompt), the most specific wins, and ties go to the one started first. A request
+  is enrolled in at most one experiment.
+- Only `source = gateway` requests inside `[starts_at, ends_at)` are enrolled.
+- `unit_id` depends on `assignment_unit`:
+  - `request`: the request id;
+  - `end_user`: the request's `user` field;
+  - `api_key`: the key id.
+- When the unit is missing (no `user`, or no key), the request is **not enrolled**: assigning
+  it at random would break per-unit consistency.
 
-**Analysis** runs per metric. A winner is reported only when both of these hold:
+**What a variant can change:**
+- `model`, which replaces the requested model;
+- `prompt_version`, a version of the matched prompt (published versions only, checked on
+  start).
 
-- each variant has reached `min_samples_per_variant`, which defaults to 200 and is set per
-  experiment
-- the difference is significant at the configured alpha, which defaults to 0.05; the test is a
-  two-proportion z-test for error rate, or a bootstrap CI of the difference in means for latency,
-  cost and feedback score
+**Recording:**
+- The assignment row (`experiment_assignments`: request id, variant, unit, bucket) is written in
+  the same transaction as the request row.
+- `requested_model` keeps what the client asked for.
+- The response carries `modelmesh.experiment` and `X-ModelMesh-Experiment`.
 
-Otherwise the result is `insufficient_data` or `no_significant_difference`. Results never say
-"winner" otherwise.
+**Lifecycle:**
+- `draft → running ⇄ paused → completed`.
+- Variants are fixed after the first start.
+- Starting re-validates variant models against current routing policies, and checks that prompt
+  versions are published.
+- Completing stores the final analysis in `experiments.result`.
+- The recurring worker job `experiments.complete_expired` (every 60 s) completes running
+  experiments whose `ends_at` has passed.
+- Running experiments are cached per process for `EXPERIMENT_CACHE_TTL_S` (default 5 s). The
+  process that changes an experiment invalidates its own cache immediately.
+
+**Analysis** (`analysis.py`, numpy via `app/evaluation/stats.py`). Each variant is compared with
+the control (ordinal 0) on four metrics:
+
+| Metric | Data | Test |
+|---|---|---|
+| `error_rate` | all enrolled requests (`status != success` is an error) | two-proportion z-test (pooled), normal CI of the difference |
+| `latency_ms` | successful requests | bootstrap CI of the difference in means |
+| `cost_usd` | successful requests with a known cost | bootstrap CI of the difference in means |
+| `feedback_score` | requests with `POST /v1/feedback` scores | bootstrap CI of the difference in means |
+
+**Verdicts:**
+- A comparison is `insufficient_data` while either side has fewer than
+  `min_samples_per_variant` values (default 200, counted per metric).
+- Otherwise it is `variant_better`, `control_better` or `no_significant_difference` at the
+  per-comparison alpha. That alpha is Bonferroni-corrected when there are several non-control
+  variants.
+
+**Overall status (primary metric only):**
+- `winner`, naming either the best significantly-better variant or the control when the
+  control beats every variant;
+- otherwise `insufficient_data`, `no_significant_difference` or `inconclusive`.
+
+**Limitations reported:**
+- `interim_result` while running (repeated looks inflate false positives);
+- `multiple_comparisons`;
+- `sparse_feedback`;
+- `truncated` (beyond 500,000 assignments);
+- `live_traffic` (provider-side variation over time).
+
+**Feedback.** `POST /v1/feedback` takes `{request_id, score 0..1, label?, comment?}`, with one
+row per request; the last write wins. The request must belong to the key's project; otherwise
+the response is 404.
 
 ## 12. Evaluation engine
 
@@ -730,8 +825,10 @@ flowchart LR
     AGG --> CMP["Comparison report<br/>paired tests between targets"]
 ```
 
-- A **target** is `{label, model (ref, bare name or policy alias), params}`.
-  `prompt_version_id` is reserved for Phase 7.
+- A **target** is `{label, model (ref, bare name or policy alias), params, prompt?}`. A target
+  with a `prompt` renders that managed prompt for every case, using the case's
+  `input.variables`; a label is pinned to its version id when the run is created
+  (`evaluation_run_targets.prompt_version_id`).
 - A run is created and enqueued in one transaction. The worker processes the missing
   `(case, target, repetition)` pairs with `run.concurrency` coroutines. Results are inserted with
   `ON CONFLICT DO NOTHING` on the unique pair key, so a crashed run **resumes**.
@@ -826,6 +923,7 @@ the dedupe index, ensures at most one runs per interval:
 | `budget.reap` | 30 s (`BUDGET_REAPER_INTERVAL_S`) |
 | `budget.reconcile` | 5 min (`BUDGET_RECONCILE_INTERVAL_S`) |
 | `cache.purge_expired` | 10 min (`CACHE_PURGE_INTERVAL_S`) |
+| `experiments.complete_expired` | 60 s (`EXPERIMENT_EXPIRY_INTERVAL_S`) |
 | `retention.purge` | planned (Phase 9) |
 
 ## 14. Security details

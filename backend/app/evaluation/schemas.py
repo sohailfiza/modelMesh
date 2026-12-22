@@ -9,7 +9,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.providers.schemas import ChatMessage, ResponseFormat
+from app.gateway.schemas import GenerationParams, PromptLabel
+from app.providers.schemas import ChatMessage
 
 MAX_CASES_PER_VERSION = 10_000
 MAX_TARGETS = 10
@@ -26,23 +27,31 @@ class ORM(BaseModel):
 
 
 class CaseInput(BaseModel):
-    """Either a full message list or a single user ``prompt`` (shorthand)."""
+    """A full message list, a single user ``prompt`` (shorthand), or ``variables`` for targets
+    that render a managed prompt (optionally with ``messages`` appended after it)."""
 
     model_config = ConfigDict(extra="forbid")
     messages: Annotated[list[ChatMessage], Field(min_length=1, max_length=256)] | None = None
     prompt: Annotated[str, Field(min_length=1, max_length=100_000)] | None = None
+    variables: dict[Annotated[str, Field(max_length=64)], Any] | None = None
 
     @model_validator(mode="after")
     def _one_of(self) -> CaseInput:
-        if (self.messages is None) == (self.prompt is None):
-            raise ValueError("give exactly one of 'messages' or 'prompt'")
+        if self.messages is not None and self.prompt is not None:
+            raise ValueError("give either 'messages' or 'prompt', not both")
+        if self.prompt is not None and self.variables is not None:
+            raise ValueError("'prompt' cannot be combined with 'variables'")
+        if self.messages is None and self.prompt is None and self.variables is None:
+            raise ValueError("give 'messages', 'prompt' or 'variables'")
         return self
 
     def to_messages(self) -> list[ChatMessage]:
+        """The case's own messages; empty for a variables-only case."""
         if self.messages is not None:
             return self.messages
-        assert self.prompt is not None
-        return [ChatMessage(role="user", content=self.prompt)]
+        if self.prompt is not None:
+            return [ChatMessage(role="user", content=self.prompt)]
+        return []
 
 
 class CaseIn(BaseModel):
@@ -113,26 +122,43 @@ class CaseOut(ORM):
 # --- runs ---------------------------------------------------------------------------------
 
 
-class TargetParams(BaseModel):
-    """Generation parameters applied to every case for one target."""
+# Generation parameters applied to every case for one target.
+TargetParams = GenerationParams
+
+
+class TargetPrompt(BaseModel):
+    """Render a managed prompt for every case, with the case's ``input.variables``. A label is
+    resolved to a version when the run is created, so a later label move does not change it."""
 
     model_config = ConfigDict(extra="forbid")
-    temperature: Annotated[float, Field(ge=0, le=2)] | None = None
-    top_p: Annotated[float, Field(ge=0, le=1)] | None = None
-    max_tokens: Annotated[int, Field(ge=1, le=100_000)] | None = None
-    stop: list[Annotated[str, Field(max_length=64)]] | None = Field(default=None, max_length=16)
-    seed: int | None = None
-    response_format: ResponseFormat | None = None
+    name: Annotated[str, Field(min_length=1, max_length=128)]
+    version: Annotated[int, Field(ge=1)] | None = None
+    label: PromptLabel | None = None
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> TargetPrompt:
+        if self.version is not None and self.label is not None:
+            raise ValueError("give either version or label, not both")
+        return self
 
 
 class TargetIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     label: Label
-    model: Annotated[str, Field(min_length=1, max_length=200)] = Field(
+    model: Annotated[str, Field(min_length=1, max_length=200)] | None = Field(
+        default=None,
         description="A model ref (provider/model), a unique bare model name, or a routing "
-        "policy alias of the project."
+        "policy alias of the project. Optional when the target's prompt version has a default "
+        "model.",
     )
     params: TargetParams = Field(default_factory=TargetParams)
+    prompt: TargetPrompt | None = None
+
+    @model_validator(mode="after")
+    def _model_or_prompt(self) -> TargetIn:
+        if self.model is None and self.prompt is None:
+            raise ValueError("a target needs a model or a prompt")
+        return self
 
 
 class MetricIn(BaseModel):
@@ -170,6 +196,7 @@ class TargetOut(ORM):
     label: str
     model: str
     params: dict[str, Any]
+    prompt_version_id: uuid.UUID | None = None
 
 
 class RunOut(ORM):
