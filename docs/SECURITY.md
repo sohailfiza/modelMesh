@@ -212,8 +212,17 @@ their own entries; retention is configurable.
 | `pip-audit` | Backend with the `semantic` extra | 1 advisory: `pillow` 13.0.0 (latest; no fixed version), CVE-2026-137940: a crafted mode-`I` TIFF run through an `ImageMath` divide or modulo by `-1` crashes the process. `pillow` is pulled in by `fastembed` for image embedding models. ModelMesh embeds text only and never decodes images, so the crash path is not reachable. **Accepted and tracked**; upgrade when a fix is released. |
 | `npm audit` | Dashboard, all dependencies | 0 vulnerabilities |
 
-Re-run with `uvx pip-audit` on `uv export --frozen --all-extras` output (without `--all-extras`
-the optional `semantic` dependencies are missed) and `npm audit` before releases.
+Both audits run in CI (`audit` job) on every push and pull request, and weekly on a schedule so
+new advisories surface without new commits:
+
+- **pip-audit** over `uv export --frozen --all-extras` (hashed, so pip-audit does not resolve
+  anything itself), covering the optional `semantic` extra and dev tools.
+- **npm audit**: any advisory in production dependencies fails the build; build and test tooling
+  fails at high severity and above.
+
+**Ignored advisories** are listed in the workflow with a one-line reason, and each one must be
+justified in the table above. Today that is only `CVE-2026-137940` (pillow). Remove the ignore
+as soon as a fixed release exists, or if image decoding is ever introduced.
 
 ## Known gaps
 
@@ -222,6 +231,5 @@ the optional `semantic` dependencies are missed) and `npm audit` before releases
   at rest, which is a deployment choice.
 - ⏳ BYOK (tenant-supplied provider keys) is not implemented, so there is no tenant secret
   storage to protect yet.
-- ⏳ Dependency audits are manual; CI does not run `pip-audit` or `npm audit` yet.
 - The worker and platform-admin paths are not covered by RLS (see above).
 - No third-party penetration test has been done.

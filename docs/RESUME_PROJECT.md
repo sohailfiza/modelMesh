@@ -48,7 +48,7 @@ GitHub Actions CI, pytest, Ruff, mypy `--strict`.
 | Database migrations | 8 Alembic revisions, tested for upgrade and downgrade |
 | Static checks | Ruff and `mypy --strict` clean across `app` and `tests` |
 | Coverage | 94 % branch coverage of the backend (clean checkout, CI configuration) |
-| CI | GitHub Actions: lint, types, 566 tests on Postgres + Redis, dashboard checks, both images; green |
+| CI | GitHub Actions: lint, types, 566 tests on Postgres + Redis, dashboard checks, dependency audits (pip-audit, npm audit, also weekly), both images; green |
 
 ## Resume bullets (verified)
 

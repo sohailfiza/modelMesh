@@ -26,6 +26,13 @@ the failing dependency.
 | mypy: `Cannot find implementation or library stub for module named "fastembed"` | Older checkout without the mypy override; the `semantic` extra is optional | Pull, or `uv sync --extra semantic` |
 | Tests touch your own Redis | They never should: tests use `TEST_REDIS_URL` (Compose Redis, db 15) with a per-run key prefix | Check `TEST_REDIS_URL` |
 
+## CI
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `audit` job fails on a commit that changed no dependencies | A new advisory was published for a locked dependency | Upgrade it (`uv lock --upgrade-package <name>`, `npm update <name>`). If no fix exists and the code path is unreachable, add `--ignore-vuln <id>` in `ci.yml` with a reason **and** a row in SECURITY.md |
+| Weekly scheduled run stopped appearing | GitHub disables scheduled workflows after 60 days without repository activity | Re-enable it on the Actions tab |
+
 ## Gateway responses
 
 | Response | Meaning | What to do |

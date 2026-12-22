@@ -513,7 +513,7 @@ Docs: [OBSERVABILITY.md](OBSERVABILITY.md), [SECURITY.md](SECURITY.md), [TESTING
 | Background request-log mode | ✅ (opt-in, off) | Measured: lower c=1 latency, lower throughput under load; kept off |
 | Benchmarks | ✅ | `benchmarks/gateway_bench.py`, `benchmarks/analytics_bench.py`; results in BENCHMARKS.md |
 | Security review | ✅ | See below |
-| Dependency audit | ✅ | `pip-audit`: 8 `orjson` advisories without a fix → `orjson` removed; 1 `pillow` advisory (via `fastembed`, image decoding not used, no fix released) accepted and documented. `npm audit`: 0 |
+| Dependency audit | ✅ | `pip-audit`: 8 `orjson` advisories without a fix → `orjson` removed; 1 `pillow` advisory (via `fastembed`, image decoding not used, no fix released) accepted and documented. `npm audit`: 0. Both run in CI (`audit` job) on every push and weekly. |
 | CI | ✅ | GitHub Actions, first run green on 2026-12-22 ([run](https://github.com/sohailfiza/modelMesh/actions/runs/51012026196)): backend lint, mypy and tests with Postgres and Redis; dashboard checks and build; both images |
 | Redis dead-letter buffer for request-log writes | ⏳ | Designed in Phase 0, not implemented; rows are lost on write failure (documented, alerted) |
 

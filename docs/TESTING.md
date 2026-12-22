@@ -99,7 +99,9 @@ accuracy, concurrent reservations) also exist as integration tests.
 ## CI
 
 `.github/workflows/ci.yml` runs lint, format check, mypy, the backend tests with Postgres and
-Redis service containers, the dashboard checks, and builds both images. It has been validated with
+Redis service containers, the dashboard checks, a dependency audit (`pip-audit` and `npm audit`,
+see [SECURITY.md](SECURITY.md#dependency-audit-2026-12-22)), and builds both images. It runs on
+every push to `main`, on pull requests, weekly (Monday 06:17 UTC), and on demand. It has been validated with
 `actionlint`. First run on GitHub, 2026-12-22: all four jobs passed (backend 3 min 32 s, dashboard 30 s,
 image builds about 1.5 min each; [run](https://github.com/sohailfiza/modelMesh/actions/runs/51012026196)).
 

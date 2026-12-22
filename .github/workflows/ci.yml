@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so newly published advisories fail the build even without new commits.
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -60,6 +64,37 @@ jobs:
         with:
           name: coverage-xml
           path: backend/coverage.xml
+
+  audit:
+    # Known-vulnerability scan of every locked dependency (all extras and dev tools included).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Python dependencies (pip-audit)
+        working-directory: backend
+        # Ignored advisories (each must be justified in docs/SECURITY.md, "Dependency audit"):
+        #   CVE-2026-137940  pillow, via fastembed: ImageMath crash on crafted TIFFs. ModelMesh
+        #                    never decodes images and no fixed release exists yet.
+        run: |
+          uv export --frozen --all-extras --no-emit-project --format requirements-txt \
+            -o "$RUNNER_TEMP/requirements-audit.txt"
+          uvx pip-audit@2.10.1 --disable-pip --progress-spinner off \
+            -r "$RUNNER_TEMP/requirements-audit.txt" \
+            --ignore-vuln CVE-2026-137940
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Dashboard dependencies (npm audit)
+        working-directory: frontend
+        # Any advisory in production dependencies fails; build and test tooling fails at high+.
+        run: |
+          npm audit --omit=dev
+          npm audit --audit-level=high
 
   frontend:
     runs-on: ubuntu-24.04
