@@ -7,12 +7,13 @@
 | Docker + Compose v2 | recent | On WSL2, enable Docker Desktop's WSL integration for your distro |
 | [uv](https://docs.astral.sh/uv/) | ≥ 0.5 | Installs and pins Python 3.12 for the backend; system Python can stay as it is |
 | make | any | Optional; every target is a thin wrapper around the commands shown |
+| Node.js | 22 | Only for dashboard development outside Docker (`frontend/`) |
 
 ## First run
 
 ```bash
 cp .env.example .env          # optional: adjust host ports and secrets
-make up                       # builds the image, starts postgres + redis, runs migrations, starts the API
+make up                       # builds images, starts postgres + redis, runs migrations, starts API, worker, dashboard
 docker compose exec -e MODELMESH_ADMIN_PASSWORD='choose-a-long-password' \
     api python -m app.cli create-admin --email you@example.com --org-name "My Org"
 curl localhost:8000/ready     # {"status":"ready",...}
@@ -27,6 +28,7 @@ The interactive API docs are at http://localhost:8000/docs. They are disabled wh
 | Postgres | 5432 | `POSTGRES_HOST_PORT` |
 | Redis | **6380** | `REDIS_HOST_PORT` (not 6379, so it doesn't clash with a locally installed Redis) |
 | API | 8000 | `API_HOST_PORT` |
+| Dashboard (nginx) | 3000 | `DASHBOARD_HOST_PORT` |
 
 All ports bind to `127.0.0.1` only.
 
@@ -46,6 +48,19 @@ processes the jobs that are ready and exits, which is handy when debugging a han
 The settings defaults (`localhost:5432` for Postgres, `localhost:6380` for Redis) match the
 Compose ports. If you changed the host ports, set `DATABASE_URL` and `REDIS_URL` in
 `backend/.env`.
+
+## Dashboard loop
+
+```bash
+make fe-install               # npm ci in frontend/
+make fe-dev                   # Vite on http://localhost:5173, proxying /admin, /v1, /health, /ready to :8000
+make fe-check                 # typecheck (tsc -b), lint (oxlint), tests (vitest)
+make fe-build                 # production bundle in frontend/dist
+```
+
+Set `MODELMESH_API_URL` to point the dev proxy at another API. The API must allow the refresh
+cookie over plain HTTP in development: `REFRESH_COOKIE_SECURE=false` (the Compose default).
+Frontend tests mock `fetch`, so they need no backend. See [DASHBOARD.md](DASHBOARD.md).
 
 ## Tests
 

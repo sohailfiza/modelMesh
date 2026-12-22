@@ -1,0 +1,131 @@
+@import 'tailwindcss';
+
+/*
+ * Design tokens. Chart colors are the dataviz reference palette (validated light and dark
+ * variants, fixed slot order). Components reference roles, never raw hex, so the theme swaps
+ * in one place. Dark mode follows the OS unless the user picks a theme (data-theme on <html>).
+ */
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --surface-2: #f3f3f3;
+  --ink: #191919;
+  --ink-2: #666666;
+  --ink-3: #8a8a8a;
+  --line: #e7e7e7;
+  --axis: #c2c2c2;
+  --ring: rgba(11, 11, 11, 0.1);
+  --accent: #2370cd;
+  --accent-ink: #ffffff;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --good: #0aac23;
+  --good-ink: #006c10;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  --critical-ink: #b42526;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme='light'])) {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --surface-2: #232323;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --ink-3: #7a7a7a;
+    --line: #303030;
+    --axis: #474747;
+    --ring: rgba(255, 255, 255, 0.1);
+    --accent: #338ced;
+    --accent-ink: #ffffff;
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --good: #0aac23;
+    --good-ink: #53c556;
+    --critical-ink: #eb6263;
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface: #191919;
+  --surface-2: #232323;
+  --ink: #efefef;
+  --ink-2: #9c9c9c;
+  --ink-3: #7a7a7a;
+  --line: #303030;
+  --axis: #474747;
+  --ring: rgba(255, 255, 255, 0.1);
+  --accent: #338ced;
+  --accent-ink: #ffffff;
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --good: #0aac23;
+  --good-ink: #53c556;
+  --critical-ink: #eb6263;
+}
+
+@theme inline {
+  --font-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-good: var(--good);
+  --color-good-ink: var(--good-ink);
+  --color-warning: var(--warning);
+  --color-serious: var(--serious);
+  --color-critical: var(--critical);
+  --color-critical-ink: var(--critical-ink);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Recharts: recessive chrome. */
+.recharts-cartesian-axis-tick-value {
+  fill: var(--ink-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.recharts-surface:focus,
+.recharts-wrapper:focus,
+.recharts-sector:focus {
+  outline: none;
+}
+
+/* Refetch keeps the frame: hold the previous render, dimmed. */
+.is-refetching {
+  opacity: 0.55;
+  transition: opacity 150ms;
+}

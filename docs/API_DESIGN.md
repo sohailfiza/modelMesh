@@ -340,7 +340,7 @@ Status: access policies, routing policies (tenant and platform) and simulate are
 | `GET /orgs/{org_id}/analytics/usage?group_by=day\|month\|model\|provider\|project\|api_key` | V |
 | `GET /orgs/{org_id}/analytics/cost?group_by=...` | V |
 | `GET /orgs/{org_id}/analytics/latency` (p50/p95/p99 by model) | V |
-| `GET /system/health` (breaker states, provider availability, queue depth) | V (P for global) |
+| `GET /system/health` (readiness checks, per-model circuit state and rolling stats, job queue) | any signed-in user; job error text P only |
 | `POST /orgs/{org_id}/cache/purge` `{scope: organization\|project\|model, id?}` → `{scope, id, semantic_rows_deleted}` | A |
 | `GET /orgs/{org_id}/audit-logs` | A |
 
@@ -359,7 +359,21 @@ Status: requests list and detail and the four analytics endpoints are implemente
 for the cache; it is `null` when there were none. Bypassed requests (cache unavailable) are not
 counted. Latency and cost figures include cache hits, as clients saw them. `cache/purge` is
 implemented (Phase 5, audited as `cache.purge`). The request detail has no payload yet (opt-in
-payload logging is Phase 9). `system/health` and `audit-logs` are not implemented yet.
+payload logging is Phase 9).
+
+`system/health` and `audit-logs` are implemented (Phase 8).
+
+- `system/health` returns `{status, checks, models, jobs}`:
+  - `status` and `checks` match `/ready`.
+  - `models` lists, for each catalog model: provider enabled and configured flags, the circuit
+    state and the router's rolling window (calls, errors, success rate, p50/p95 latency).
+  - `jobs` gives queued, retry and running counts, the age of the oldest due job, and 24-hour
+    counts by status and kind.
+  - `recent_failures` (with the error text, truncated to 500 characters) is returned only to
+    platform admins; others get `null`.
+- `audit-logs` filters by `action` (prefix; `%` and `_` match literally), `target_type`, `from`
+  and `to`, and pages by cursor (`limit` ≤ 200). Each entry carries the actor's email when the
+  actor is a user.
 
 Organization and project `settings.cache` (`mode`, `ttl_s`, `semantic_threshold`,
 `semantic_max_temperature`, `exact_allow_sampling`) are validated on write; an invalid value is

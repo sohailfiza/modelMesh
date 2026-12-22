@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 7)_
+_Last updated: 2026-12-22 (end of Phase 8)_
 
 Legend:
 - ✅ implemented and tested
@@ -20,8 +20,8 @@ Legend:
 | 5: Caching | ✅ (details below) |
 | 6: Evaluation engine and job queue | ✅ (details below) |
 | 7: Experiments and prompt management | ✅ (details below) |
-| 8: Dashboard | next |
-| 9 | 📐 |
+| 8: Dashboard | ✅ (details below) |
+| 9: Production readiness | next |
 
 ## Phase 1: Backend foundation
 
@@ -424,6 +424,74 @@ Design and behavior: [PROMPTS_AND_EXPERIMENTS.md](PROMPTS_AND_EXPERIMENTS.md),
   Found in code review before the tests ran; fields are now applied as Python values. The
   draft-edit test covers the path.
 
+## Phase 8: Admin dashboard
+
+Design and behavior: [DASHBOARD.md](DASHBOARD.md). Code: `frontend/` (React 19, TypeScript,
+Vite 8, Tailwind CSS 4, Recharts 3, TanStack Query, React Router 7).
+
+| Item | Status | Notes |
+|---|---|---|
+| Sign-in and session | ✅ | Access token in memory only; the HttpOnly refresh cookie restores the session on reload; concurrent 401s share one refresh; an expired session returns to sign-in. |
+| Same-origin serving | ✅ | Vite dev proxy and, in the container, nginx proxy `/admin`, `/v1`, `/health`, `/ready` to the API. No CORS needed. `/metrics` is not proxied. CSP, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`. |
+| Overview | ✅ | Total, successful and failed requests, average and P95 latency, tokens, estimated spend, cache hit rate, provider availability, model distribution, requests and spend per day. All from `analytics/overview` and `analytics/usage`. |
+| Usage and cost analytics | ✅ | Group by day, month, model, provider, project or API key; latency percentiles with TTFT and gateway overhead; spend by model, project and provider; cost per successful request. |
+| Filters | ✅ | Date range (presets or custom UTC days), project, provider and model, in one row above the content; kept in the URL and carried across pages. Tenant = the organization picker. |
+| Request logs | ✅ | Cursor pagination, status filter, detail with attempts, usage records and the routing decision. |
+| Organizations, members, projects, API keys | ✅ | Create, rename, archive; add, re-role and remove members; key creation shows the plaintext key once; revoke. Controls hidden below the role the API requires (the API still enforces it). |
+| Providers, model registry, pricing | ✅ | Credential presence (never the credential), enable/disable, model status, price history, new price versions (platform admins). |
+| Routing policies | ✅ | Organization and platform policies (JSON editor validated by the API), organization access policy, routing simulation (no provider call). |
+| Budgets and rate limits | ✅ | Budget status meters (spent, reserved, remaining) refreshed every 30 s; create, enable/disable and delete budgets; edit organization limits. |
+| Evaluation datasets, runs, comparisons | ✅ | Versions and cases (JSONL upload), runs with live progress and cancel, per-case results, comparison report with CIs, paired tests, verdicts, limitations and methodology. |
+| Experiments and prompts | ✅ | Experiment lifecycle and results (winner only when the API declares one; interim and sample-size notices shown); prompt versions, publish, label moves (rollback) and test runs. |
+| System health | ✅ | New endpoint `GET /admin/v1/system/health`: readiness checks, per-model circuit state and rolling router stats, job-queue counts. Job error text is returned to platform admins only. |
+| Settings and audit log | ✅ | Account, password change, organization details; new endpoint `GET /admin/v1/orgs/{org_id}/audit-logs` (admins; action-prefix filter, cursor pagination). |
+| Charts | ✅ | Dataviz reference palette (validated: light and dark pass all hard checks; light slots 2–3 are below 3:1 contrast, mitigated by the table view on every chart). One axis, legends only for two or more series, status always icon + label, dark mode re-stepped. |
+| Editing org settings (cache policy, logging) in the UI | ⏳ | Shown read-only; changed through the admin API. |
+| Creating models and recalculating prices in the UI | ⏳ | Admin API only. |
+
+### Verification (local, 2026-12-22)
+
+- Backend: `pytest` **538 passed** (11 opt-in deselected); 4 new integration tests for system
+  health (live breaker and stats, platform-admin-only job errors, authentication) and the audit
+  log (filters, LIKE wildcards matched literally, pagination, tenant isolation, viewer 403).
+  `ruff check`, `ruff format --check`, `mypy --strict` (`app` + `tests`, 208 files): clean.
+- Frontend: `tsc -b` clean, `oxlint` clean, **29 Vitest tests** passing:
+  - unit tests for formatting (missing values render as a dash, never 0), filters and
+    windows, JSONL parsing, template placeholders, and the API client (bearer token, single
+    shared refresh on concurrent 401s, session expiry, structured and validation errors);
+  - page tests against a mocked API: sign-in and failed sign-in, overview figures and the
+    filter window, chart table view, API key shown once, viewer gating, experiment with
+    insufficient data (no winner), system health wording, routes clear of proxied paths.
+  - The viewer-gating test was checked by removing the role check: it failed, then passed
+    again once restored.
+  - Frontend line coverage is not measured.
+- Production build: largest chunks 446 kB (Recharts, loaded only on chart pages) and 316 kB
+  (app shell), both gzip-compressed to about 125 kB and 100 kB.
+- Docker Compose: the `dashboard` service built and became healthy on port 3000. Through nginx:
+  login set the refresh cookie (`HttpOnly`, `SameSite=Strict`, path `/admin/v1/auth`),
+  refresh by cookie worked, deep links served the app shell, `/metrics` was not proxied.
+- Headless Chromium (Playwright) against the Compose stack with a seeded demo organization
+  (mock providers only: 420 gateway requests, a 36-case evaluation run, a prompt with two
+  versions, a running experiment): all 18 pages loaded with no console errors and no failed
+  admin calls (apart from the expected 401 of the pre-login session check). Light and dark
+  screenshots were reviewed by eye; the dark experiment modal and evaluation pages were
+  exercised interactively.
+- **Not verified:** browsers other than Chromium, screen readers, narrow (mobile) layouts,
+  very large organizations (thousands of projects or budgets on one page).
+
+### Problems found and fixed during Phase 8
+
+- **The `/health` dashboard route collided with the API liveness path.** A full page load of
+  `/health` was proxied to the backend and showed `{"status": "ok"}`. The page moved to
+  `/system-health`; a test now checks that no dashboard route uses a proxied prefix.
+- **Filter selects ignored their width.** A base `w-full` class won over the caller's width;
+  fields now take full width only when no width is given.
+- **Sub-millisecond latencies read "0 ms" and tiny p-values "0.0000".** Values under 10 ms show
+  one decimal; p-values below 0.0001 show `<0.0001`.
+- **The cache hit rate showed "no lookups" for the first seeded traffic.** Not a dashboard bug:
+  those requests used the provider default temperature, and sampled outputs are deliberately not
+  cached (LLD §7). Repeated `temperature: 0` requests then showed 44 exact hits of 50 lookups.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -445,7 +513,7 @@ Design and behavior: [PROMPTS_AND_EXPERIMENTS.md](PROMPTS_AND_EXPERIMENTS.md),
 | Evaluation engine + LLM-as-a-judge (5.8) | ✅ | 6 |
 | Postgres job queue + worker (ADR-0008) | ✅ | 6 |
 | Experiments, prompt management, feedback (5.9, 5.10) | ✅ | 7 |
-| Dashboard (7) | 📐 | 8 |
+| Dashboard (7) | ✅ | 8 |
 | Full OpenTelemetry, metrics, load and failure tests (9, 10) | 📐 | 9 |
 | Postgres RLS | ⏳ | 9 |
 | BYOK credentials, `/v1/embeddings`, extra providers | ⏳ | post-v1 |

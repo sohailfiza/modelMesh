@@ -22,14 +22,12 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@router.get("/ready")
-async def ready(request: Request) -> JSONResponse:
-    """Readiness: Postgres reachable and migrated, Redis reachable.
+async def readiness(state: Any) -> tuple[str, dict[str, Any]]:
+    """Dependency checks shared by ``/ready`` and the admin system-health view.
 
-    Redis down => ``degraded`` (200): the gateway can still serve with documented fallbacks.
-    Postgres down or schema behind => ``not_ready`` (503).
+    Returns ``(status, checks)`` where status is ``ready``, ``degraded`` (Redis down: the gateway
+    serves with documented fallbacks) or ``not_ready`` (Postgres down or schema behind).
     """
-    state = request.app.state
     checks: dict[str, Any] = {}
 
     try:
@@ -64,11 +62,17 @@ async def ready(request: Request) -> JSONResponse:
         checks["database"]["status"] == "ok" and checks.get("migrations", {}).get("status") == "ok"
     )
     if not db_ok:
-        status, code = "not_ready", 503
-    elif checks["redis"]["status"] != "ok":
-        status, code = "degraded", 200
-    else:
-        status, code = "ready", 200
+        return "not_ready", checks
+    if checks["redis"]["status"] != "ok":
+        return "degraded", checks
+    return "ready", checks
+
+
+@router.get("/ready")
+async def ready(request: Request) -> JSONResponse:
+    """Readiness: Postgres reachable and migrated, Redis reachable (see ``readiness``)."""
+    status, checks = await readiness(request.app.state)
+    code = 503 if status == "not_ready" else 200
     return JSONResponse({"status": status, "checks": checks}, status_code=code)
 
 

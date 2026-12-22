@@ -59,4 +59,25 @@ test-unit: ## Unit tests only (no Postgres/Redis needed)
 	$(UV) pytest -m "not integration"
 
 .PHONY: check
-check: lint typecheck test ## Everything CI runs
+check: lint typecheck test fe-check ## Everything CI runs (backend and dashboard)
+
+# --- dashboard (frontend/) -----------------------------------------------------------------
+
+FRONTEND := frontend
+
+.PHONY: fe-install
+fe-install: ## Install dashboard dependencies (Node 22)
+	cd $(FRONTEND) && npm ci
+
+.PHONY: fe-dev
+fe-dev: ## Run the dashboard dev server on :5173 (proxies the API on :8000)
+	cd $(FRONTEND) && npm run dev
+
+.PHONY: fe-check
+fe-check: ## Dashboard type check, lint and tests
+	cd $(FRONTEND) && npm run typecheck && npm run lint && npm test
+
+.PHONY: fe-build
+fe-build: ## Production build of the dashboard into frontend/dist
+	cd $(FRONTEND) && npm run build
+

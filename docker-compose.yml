@@ -100,6 +100,16 @@ services:
       redis:
         condition: service_healthy
 
+  dashboard:
+    build: ./frontend
+    environment:
+      API_UPSTREAM: api:8000
+    ports:
+      - "127.0.0.1:${DASHBOARD_HOST_PORT:-3000}:8080"
+    depends_on:
+      api:
+        condition: service_started
+
 volumes:
   pgdata:
   embeddings:

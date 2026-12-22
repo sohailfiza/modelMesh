@@ -12,6 +12,7 @@ from app.api.admin import (
     policies,
     projects,
     prompts,
+    system,
 )
 
 router = APIRouter(prefix="/admin/v1")
@@ -29,3 +30,4 @@ router.include_router(cache.router)
 router.include_router(evaluation.router)
 router.include_router(prompts.router)
 router.include_router(experiments.router)
+router.include_router(system.router)
