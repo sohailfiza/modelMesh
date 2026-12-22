@@ -30,6 +30,7 @@ from app.database.models import (
     RequestPayload,
     UsageRecord,
 )
+from app.database.tenant_scope import tenant_session
 from app.experiments.assign import Assignment
 from app.gateway.payloads import PayloadRecord
 from app.observability.logging import get_logger
@@ -99,7 +100,7 @@ class RequestLogWriter:
 
     async def write(self, e: RequestLogEntry) -> bool:
         try:
-            async with self._sessionmaker() as session:
+            async with tenant_session(self._sessionmaker, e.organization_id) as session:
                 session.add(
                     RequestLog(
                         id=e.id,

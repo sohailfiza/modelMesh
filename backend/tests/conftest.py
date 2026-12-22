@@ -25,15 +25,16 @@ from alembic import command
 from alembic.config import Config
 from asgi_lifespan import LifespanManager
 from fastapi import APIRouter, FastAPI
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.api.deps import ApiKeyDep, require_scope
+from app.api.deps import ApiKeyDep, OrgAccessDep, SessionDep, require_scope
 from app.audit.service import SYSTEM_ACTOR
 from app.catalog.sync import sync_catalog
 from app.core.redis import RedisClient
 from app.core.settings import Settings
 from app.database.base import Base
+from app.database.models import Project
 from app.main import BACKEND_DIR, create_app
 from app.tenants.auth_service import AuthService
 from app.tenants.rbac import ApiKeyScope
@@ -116,6 +117,12 @@ def _install_test_routes(app: FastAPI) -> None:
     @router.get("/needs-debug", dependencies=[require_scope(ApiKeyScope.DEBUG)])
     async def needs_debug() -> dict[str, bool]:
         return {"ok": True}
+
+    @router.get("/orgs/{org_id}/unfiltered-projects")
+    async def unfiltered_projects(access: OrgAccessDep, session: SessionDep) -> list[str]:
+        """A deliberately buggy query (no organization filter) inside an org-scoped request:
+        row-level security must still limit it to the caller's organization."""
+        return [str(p) for p in (await session.scalars(select(Project.id))).all()]
 
     app.include_router(router)
 

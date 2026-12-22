@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.settings import Settings
+from app.database import tenant_scope
 from app.observability.tracing import instrument_engine
 
 
@@ -32,6 +33,7 @@ class Database:
             connect_args={"server_settings": {"application_name": settings.app_name}},
         )
         instrument_engine(self.engine)
+        tenant_scope.configure(enabled=settings.database_tenant_rls)
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def session(self) -> AsyncIterator[AsyncSession]:
@@ -46,6 +48,18 @@ class Database:
         async with self.engine.connect() as conn:
             result = await conn.execute(text("SELECT version_num FROM alembic_version"))
             return result.scalar_one_or_none()
+
+    async def tenant_role_usable(self) -> bool:
+        """Whether the login role can switch to the row-level-security tenant role."""
+        async with self.engine.connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :role) "
+                    "AND pg_has_role(current_user, :role, 'MEMBER')"
+                ),
+                {"role": tenant_scope.TENANT_ROLE},
+            )
+            return bool(result.scalar())
 
     async def dispose(self) -> None:
         await self.engine.dispose()

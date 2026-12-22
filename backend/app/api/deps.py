@@ -15,6 +15,7 @@ from app.core.errors import AuthenticationError, PermissionDeniedError
 from app.core.redis import RedisClient
 from app.core.settings import Settings
 from app.database.session import Database
+from app.database.tenant_scope import scope_session
 from app.tenants.api_keys import ApiKeyAuthenticator
 from app.tenants.auth_service import AuthService
 from app.tenants.organizations import OrganizationService
@@ -91,7 +92,10 @@ PlatformAdmin = Annotated[UserPrincipal, Depends(require_platform_admin)]
 async def get_org_access(
     org_id: Annotated[uuid.UUID, Path()], user: CurrentUser, session: SessionDep
 ) -> OrgAccess:
-    return await OrganizationService(session).resolve_access(user, org_id)
+    access = await OrganizationService(session).resolve_access(user, org_id)
+    # Row-level security from here on: the rest of this request's session sees only this org.
+    await scope_session(session, org_id)
+    return access
 
 
 OrgAccessDep = Annotated[OrgAccess, Depends(get_org_access)]

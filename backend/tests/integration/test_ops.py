@@ -20,6 +20,7 @@ async def test_ready_reports_all_checks(client: httpx.AsyncClient) -> None:
     assert body["checks"]["migrations"]["current"] == body["checks"]["migrations"]["expected"]
     assert body["checks"]["redis"]["status"] == "ok"
     assert body["checks"]["providers"]["configured"] == ["mock"]
+    assert body["checks"]["tenant_rls"]["status"] == "ok"
 
 
 async def test_ready_is_degraded_when_redis_is_down(migrated_db: str) -> None:

@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     database_max_overflow: int = Field(default=10, ge=0)
     database_pool_timeout_s: float = Field(default=5.0, gt=0)
     database_echo: bool = False
+    # Row-level security for tenant-scoped sessions (needs migration 0008 and the role grant).
+    database_tenant_rls: bool = True
 
     # --- Redis ----------------------------------------------------------------------------
     redis_url: str = "redis://localhost:6380/0"  # docker compose publishes Redis on 6380

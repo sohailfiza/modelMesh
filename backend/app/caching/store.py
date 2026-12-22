@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.redis import RedisClient
 from app.core.time import utcnow
 from app.database.models import SemanticCacheEntry
+from app.database.tenant_scope import tenant_session
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +97,7 @@ class SemanticCache:
     ) -> tuple[CachedResponse, float] | None:
         e = SemanticCacheEntry
         distance = e.embedding.cosine_distance(embedding).label("distance")
-        async with self._sessionmaker() as session:
+        async with tenant_session(self._sessionmaker, organization_id) as session:
             row = (
                 await session.execute(
                     select(e.id, e.response, distance)
@@ -133,7 +134,7 @@ class SemanticCache:
         value: CachedResponse,
         ttl_s: int,
     ) -> None:
-        async with self._sessionmaker() as session:
+        async with tenant_session(self._sessionmaker, organization_id) as session:
             session.add(
                 SemanticCacheEntry(
                     organization_id=organization_id,
@@ -164,7 +165,7 @@ class SemanticCache:
             stmt = stmt.where(e.project_id == project_id)
         if model_id is not None:
             stmt = stmt.where(e.model_id == model_id)
-        async with self._sessionmaker() as session:
+        async with tenant_session(self._sessionmaker, organization_id) as session:
             result = await session.execute(stmt)
             await session.commit()
         return int(result.rowcount or 0)  # type: ignore[attr-defined]
