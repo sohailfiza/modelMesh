@@ -8,12 +8,12 @@ The order reflects value against effort for a small team, not commitments.
 
 These are cheap and turn existing claims into checked facts.
 
-1. **Run CI on GitHub.** The workflow exists and passes `actionlint`, but it has never run.
-2. **Live provider smoke tests.** `tests/live` covers OpenAI, Anthropic and Gemini with tiny
+1. **Live provider smoke tests.** `tests/live` covers OpenAI, Anthropic and Gemini with tiny
    requests. They need keys and make small billed requests; they have never been run.
-3. **Measure on server hardware** with several API replicas, to replace the single-laptop
+2. **Measure on server hardware** with several API replicas, to replace the single-laptop
    figures in [BENCHMARKS.md](BENCHMARKS.md).
-4. **Tested backup and restore** procedure for Postgres.
+3. **Tested backup and restore** procedure for Postgres.
+4. **Dependency audits in CI** (`pip-audit` with all extras, `npm audit`).
 
 ## Performance
 

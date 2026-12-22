@@ -36,7 +36,7 @@ source of truth, Redis for hot state ([ADR-0001](adr/0001-modular-monolith.md)).
 Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 (async), Alembic, HTTPX, PostgreSQL 16 with
 pgvector, Redis 7 (Lua scripts), FastEmbed (local ONNX embeddings), OpenTelemetry, Prometheus,
 structlog; React 19, TypeScript, Vite, Tailwind CSS, Recharts, TanStack Query; Docker Compose,
-GitHub Actions (written, not yet run), pytest, Ruff, mypy `--strict`.
+GitHub Actions CI, pytest, Ruff, mypy `--strict`.
 
 ## Size and verification
 
@@ -47,6 +47,8 @@ GitHub Actions (written, not yet run), pytest, Ruff, mypy `--strict`.
 | Dashboard | ~7,100 lines of TypeScript/TSX; 29 Vitest tests; 18 pages |
 | Database migrations | 8 Alembic revisions, tested for upgrade and downgrade |
 | Static checks | Ruff and `mypy --strict` clean across `app` and `tests` |
+| Coverage | 94 % branch coverage of the backend (clean checkout, CI configuration) |
+| CI | GitHub Actions: lint, types, 566 tests on Postgres + Redis, dashboard checks, both images; green |
 
 ## Resume bullets (verified)
 
@@ -139,6 +141,5 @@ GitHub Actions (written, not yet run), pytest, Ruff, mypy `--strict`.
 ## Honest limitations
 
 - Real provider adapters were never run against the live APIs (no keys were used).
-- CI has never run on GitHub.
 - Benchmarks are single-laptop, single-process, mock-provider numbers.
 - No production deployment, users, or traffic.

@@ -1,5 +1,7 @@
 # ModelMesh
 
+[![CI](https://github.com/sohailfiza/modelMesh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sohailfiza/modelMesh/actions/workflows/ci.yml)
+
 An AI gateway and evaluation platform. It provides one OpenAI-compatible API in front of OpenAI,
 Anthropic and Google Gemini, with:
 
@@ -12,7 +14,7 @@ Anthropic and Google Gemini, with:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phases 0–9 complete** (local only; never deployed). Implemented:
+> **Status: Phases 0–9 complete** (never deployed). Implemented:
 > - auth, tenancy, RBAC, the audit log, and Postgres row-level security as a second isolation layer
 > - OpenAI, Anthropic and Gemini adapters (mock-tested; **not yet run against the live APIs**)
 > - the unified chat API with streaming
@@ -26,7 +28,8 @@ Anthropic and Google Gemini, with:
 > - tracing (API, database, Redis, provider calls, jobs), Prometheus metrics and alert rules,
 >   opt-in payload logging with retention, and reproducible benchmarks
 >
-> CI is written but has never run on GitHub. See
+> CI (GitHub Actions) runs lint, type checks, the full test suite against Postgres and Redis, and
+> both image builds on every push. See
 > [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): only capabilities marked ✅
 > there exist.
 

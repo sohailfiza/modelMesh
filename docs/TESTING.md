@@ -100,7 +100,12 @@ accuracy, concurrent reservations) also exist as integration tests.
 
 `.github/workflows/ci.yml` runs lint, format check, mypy, the backend tests with Postgres and
 Redis service containers, the dashboard checks, and builds both images. It has been validated with
-`actionlint` but has **never run on GitHub**, because the repository has not been pushed.
+`actionlint`. First run on GitHub, 2026-12-22: all four jobs passed (backend 3 min 32 s, dashboard 30 s,
+image builds about 1.5 min each; [run](https://github.com/sohailfiza/modelMesh/actions/runs/51012026196)).
+
+CI installs the backend **without** the optional `semantic` extra, so it also checks that the
+code and tests work without FastEmbed. The same configuration run locally from a clean clone
+gave 566 passed and 94 % branch coverage.
 
 ## Last local run
 

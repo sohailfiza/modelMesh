@@ -21,7 +21,7 @@ Legend:
 | 6: Evaluation engine and job queue | ✅ (details below) |
 | 7: Experiments and prompt management | ✅ (details below) |
 | 8: Dashboard | ✅ (details below) |
-| 9: Production readiness | ✅ (details below; CI never run on GitHub) |
+| 9: Production readiness | ✅ (details below) |
 
 ## Phase 1: Backend foundation
 
@@ -45,7 +45,7 @@ Legend:
 | Audit log | ✅ | Written in the same transaction as each admin mutation, with redacted `changes` |
 | Tenant isolation | ✅ | Repository scoping. 21 cross-tenant request cases return 404. Metadata test on `organization_id`. |
 | Docker image + Compose | ✅ | Non-root image; `migrate` one-shot service; Postgres (pgvector) and Redis. Verified locally: `docker compose up --wait`, `/ready`, admin bootstrap, login. |
-| CI (GitHub Actions) | 🟡 | Lint, mypy, tests with Postgres and Redis services, image build. Validated with actionlint but **never run on GitHub**, because the repo is local only. |
+| CI (GitHub Actions) | ✅ | Lint, mypy, tests with Postgres and Redis services, image builds. Written in Phase 1; first run on GitHub at the end of Phase 9 (green). |
 | Postgres RLS | ✅ | Implemented in Phase 9 (ADR-0010) |
 
 ### Verification (local, 2026-12-22)
@@ -514,7 +514,7 @@ Docs: [OBSERVABILITY.md](OBSERVABILITY.md), [SECURITY.md](SECURITY.md), [TESTING
 | Benchmarks | ✅ | `benchmarks/gateway_bench.py`, `benchmarks/analytics_bench.py`; results in BENCHMARKS.md |
 | Security review | ✅ | See below |
 | Dependency audit | ✅ | `pip-audit`: 8 `orjson` advisories without a fix → `orjson` removed; 1 `pillow` advisory (via `fastembed`, image decoding not used, no fix released) accepted and documented. `npm audit`: 0 |
-| CI | 🟡 | Workflow updated; never run on GitHub |
+| CI | ✅ | GitHub Actions, first run green on 2026-12-22 ([run](https://github.com/sohailfiza/modelMesh/actions/runs/51012026196)): backend lint, mypy and tests with Postgres and Redis; dashboard checks and build; both images |
 | Redis dead-letter buffer for request-log writes | ⏳ | Designed in Phase 0, not implemented; rows are lost on write failure (documented, alerted) |
 
 ### Security review findings (fixed)
@@ -557,7 +557,9 @@ Docs: [OBSERVABILITY.md](OBSERVABILITY.md), [SECURITY.md](SECURITY.md), [TESTING
 - Tracing against Jaeger 2.23 and scraping by Prometheus 3.17 with all 8 rules loaded were
   checked earlier in the phase.
 - Benchmarks: see [Verified benchmarks](#verified-benchmarks).
-- **Not verified:** CI on GitHub, live provider APIs, Alertmanager delivery, multiple API
+- CI on GitHub (pushed 2026-12-22): all four jobs passed on the first run. A clean clone
+  installed as in CI (no `semantic` extra) also passed locally: 566 tests, 94 % branch coverage.
+- **Not verified:** live provider APIs, Alertmanager delivery, multiple API
   replicas, any deployment beyond one laptop.
 - During this phase Docker Desktop's engine stopped once mid-run; the integration tests then
   hung on connection timeouts until it was restarted (now in TROUBLESHOOTING.md).
@@ -607,7 +609,7 @@ Docs: [OBSERVABILITY.md](OBSERVABILITY.md), [SECURITY.md](SECURITY.md), [TESTING
 | Full OpenTelemetry, metrics, alert rules, load and failure tests (9, 10) | ✅ | 9 |
 | Postgres RLS | ✅ | 9 |
 | Opt-in payload logging and retention (8) | ✅ | 9 |
-| CI on GitHub | 🟡 (written, never run) | — |
+| CI on GitHub | ✅ | 9 |
 | BYOK credentials, `/v1/embeddings`, extra providers | ⏳ | post-v1 |
 
 ## Verified benchmarks

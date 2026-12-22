@@ -222,6 +222,6 @@ the optional `semantic` dependencies are missed) and `npm audit` before releases
   at rest, which is a deployment choice.
 - ⏳ BYOK (tenant-supplied provider keys) is not implemented, so there is no tenant secret
   storage to protect yet.
-- ⏳ CI has never run on GitHub; dependency audits are manual.
+- ⏳ Dependency audits are manual; CI does not run `pip-audit` or `npm audit` yet.
 - The worker and platform-admin paths are not covered by RLS (see above).
 - No third-party penetration test has been done.

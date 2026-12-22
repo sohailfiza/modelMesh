@@ -104,4 +104,4 @@ tests or measurement · 🟡 partial · ⏳ not implemented. Design detail is in
 | NFR-8 | Distributed tracing with correlation IDs | ✅ | `test_tracing.py`; Jaeger check |
 | NFR-9 | Test suite needs no paid keys | ✅ | default `pytest` run |
 | NFR-10 | Type-checked (`mypy --strict`) and linted | ✅ | `make check` |
-| NFR-11 | CI on every push | 🟡 | Workflow written; never run on GitHub |
+| NFR-11 | CI on every push | ✅ | GitHub Actions; first run green on 2026-12-22 ([run](https://github.com/sohailfiza/modelMesh/actions/runs/51012026196)) |
