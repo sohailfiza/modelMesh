@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.budgets.manager import BudgetManager, BudgetStore
+from app.caching.embeddings import build_embedder
+from app.caching.policy import CacheConfig, CacheConfigStore
+from app.caching.service import ResponseCache
+from app.caching.store import ExactCache, SemanticCache
 from app.catalog.snapshot import CatalogCache
 from app.core.redis import RedisClient
 from app.core.settings import Settings
@@ -34,12 +38,14 @@ class Gateway:
     chat: ChatCompletionService
     providers: ProviderRegistry
     admission: AdmissionControl
+    cache: ResponseCache
 
     def invalidate_caches(self) -> None:
         self.catalog.invalidate()
         self.policies.invalidate()
         self.stats.clear_cache()
         self.admission.invalidate()
+        self.cache.invalidate()
 
 
 def build_gateway(
@@ -58,6 +64,14 @@ def build_gateway(
         budgets=BudgetManager(redis, db.sessionmaker),
         budget_store=BudgetStore(db.sessionmaker, settings.budget_cache_ttl_s),
     )
+    cache = ResponseCache(
+        configs=CacheConfigStore(
+            db.sessionmaker, CacheConfig.from_settings(settings), settings.cache_config_ttl_s
+        ),
+        exact=ExactCache(redis),
+        semantic=SemanticCache(db.sessionmaker),
+        embedder=build_embedder(settings.embedding_provider, settings.embedding_cache_dir),
+    )
     chat = ChatCompletionService(
         settings=settings,
         catalog=catalog,
@@ -69,5 +83,8 @@ def build_gateway(
             redis, lock_ttl_s=settings.idempotency_lock_ttl_s, ttl_s=settings.idempotency_ttl_s
         ),
         admission=admission,
+        cache=cache,
     )
-    return Gateway(catalog, policies, stats, breaker, router, executor, chat, providers, admission)
+    return Gateway(
+        catalog, policies, stats, breaker, router, executor, chat, providers, admission, cache
+    )

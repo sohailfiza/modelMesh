@@ -112,6 +112,17 @@ class Settings(BaseSettings):
     budget_reaper_interval_s: float = Field(default=30.0, gt=0)
     budget_reconcile_interval_s: float = Field(default=300.0, gt=0)
 
+    # --- Response cache (LLD §8) ---
+    cache_default_mode: Literal["off", "exact", "semantic"] = "exact"
+    cache_default_ttl_s: int = Field(default=3600, ge=1, le=7 * 86_400)
+    cache_semantic_threshold: float = Field(default=0.95, ge=0.5, le=1.0)
+    cache_semantic_max_temperature: float = Field(default=0.3, ge=0, le=2)
+    cache_config_ttl_s: float = Field(default=5.0, ge=0)
+    # fastembed (local ONNX, default) | hash (lexical; tests/dev only) | none (semantic off)
+    embedding_provider: Literal["fastembed", "hash", "none"] = "fastembed"
+    embedding_cache_dir: str | None = None
+    embedding_warmup: bool = True
+
     # --- Observability --------------------------------------------------------------------
     log_level: str = "INFO"
     log_json: bool = True

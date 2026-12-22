@@ -502,68 +502,149 @@ What was built differs from §6–7.3 in these places. The full description is i
 
 ## 8. Caching
 
-### 8.1 Eligibility
+**Implemented (Phase 5).** Code: `app/caching/` (`policy.py` eligibility and configuration,
+`keys.py` keys, `store.py` the two layers, `embeddings.py`, `service.py` the orchestration,
+`admin.py` purge). Design decision: [ADR-0009](adr/0009-semantic-cache.md).
 
-A request is cache-eligible only when all of these hold:
+### 8.1 Configuration and eligibility
 
-- the cache mode resolves to something other than `off`; the order is request, then project, then
-  org setting
-- it is not streaming, or streaming replay is enabled (cached responses can be re-emitted as one
-  SSE chunk)
-- it has no tools
-- the exact cache requires `temperature == 0` or a `seed`, unless the project sets
-  `cache.exact_allow_sampling = true` (an unset temperature counts as the provider default, 1.0)
-- the semantic cache requires `temperature <= cache.semantic_max_temperature` (default 0.3) and a
-  `response_format` other than `json_schema`
-- the request does not set `modelmesh.cache.mode = "off"`, and does not set
-  `modelmesh.cache.exact_output_required = true`, which disables the semantic cache only
+Configuration resolves in this order, each level overriding only the keys it sets:
+platform defaults (`MM_CACHE_*` settings) → `organizations.settings.cache` →
+`projects.settings.cache` → the request's `modelmesh.cache` block (`mode`, `ttl_s`,
+`exact_output_required`). Settings keys: `mode` (`off` | `exact` | `semantic`, default `exact`),
+`ttl_s` (default 3600, at most 7 days), `semantic_threshold` (default 0.95, 0.5–1.0),
+`semantic_max_temperature` (default 0.3) and `exact_allow_sampling` (default false). Values are
+validated when an admin writes them.
 
-### 8.2 Exact cache
+A request uses the cache only when all of these hold:
+
+- the mode is not `off`;
+- at least one routing candidate allows caching (`models.metadata.cache_enabled` is not `false`);
+- **exact layer:** `temperature == 0` or a `seed` is set, unless `exact_allow_sampling` is on.
+  An unset temperature counts as the provider default (1.0), so ordinary sampled requests are not
+  cached;
+- **semantic layer:** mode `semantic`, `temperature <= semantic_max_temperature`, no
+  `json_schema` response format, `exact_output_required` not set, and the last message is a
+  plain-text user message (no images, not an assistant turn).
+
+Tool calling is not part of the v1 API, so requests with tools never reach the cache.
+Streaming requests are eligible: a hit is replayed as SSE (§8.4).
+
+### 8.2 Keys
 
 ```
-namespace = sha256(org_id | project_id | provider/model | prompt_version_id | cache_generation)
-key       = sha256(canonical_json({messages, temperature, top_p, max_tokens, stop, seed,
-                                   response_format, tools, tool_choice}))
-redis key = mm:xc:{namespace}:{key}
+namespace = sha256([org_id, project_id, requested_model, routing_policy_id,
+                    routing_policy_version, strategy, prompt_version_id (Phase 7: null),
+                    [org_generation, project_generation]])
+exact key = sha256({messages, every generation parameter})
+context   = sha256({all messages except the last, every generation parameter})
 ```
 
-`cache_generation` is a per-org counter. Incrementing it invalidates the whole org's exact cache in
-O(1). Model-level and prompt-level invalidation follow from the namespace inputs.
+- "Every generation parameter" is the request body minus fields that cannot change the output:
+  `model` (already in the namespace), `stream`, `stream_options`, `user` and `modelmesh`.
+  `max_tokens` and `max_completion_tokens` are normalized to one key.
+- Editing a routing policy bumps its `version`, which changes the namespace, so answers produced
+  under the old routing are not served under the new one.
+- The generations are Redis counters (`xcgen:o:{org}`, `xcgen:p:{project}`). Bumping one
+  invalidates every exact entry under it in O(1); the old keys expire through their TTL.
 
-### 8.3 Semantic cache
+### 8.3 Lookup
 
-Only the **final user message** is compared semantically. Everything else must match exactly
-through `context_hash = sha256(system prompt + all prior turns + generation params)`. This keeps
-approximation away from multi-turn state and system-prompt changes.
+`ResponseCache.lookup` runs after routing and rate limits, before the budget reservation:
 
-The steps are:
-
-1. Embed the final user message with the configured `EmbeddingProvider`. The default is fastembed
-   `BAAI/bge-small-en-v1.5`, 384-d, run locally.
-2. Query the top 1 match:
+1. Read the two generations from Redis. If Redis is unavailable the request is served uncached
+   with `cache_result = "bypass"`.
+2. Exact layer: `GET xc:{namespace}:{key}` (JSON value).
+3. Semantic layer, if planned and the exact layer missed: embed the final user message, then
 
    ```sql
-   SELECT ... FROM semantic_cache_entries
-   WHERE organization_id = :org AND namespace = :ns AND context_hash = :ch AND expires_at > now()
-   ORDER BY embedding <=> :vec LIMIT 1
+   SELECT id, response, embedding <=> :vec AS distance FROM semantic_cache_entries
+   WHERE organization_id = :org AND namespace = :ns AND context_hash = :ctx
+     AND embedding_model = :model AND expires_at > now()
+   ORDER BY distance LIMIT 1
    ```
 
-   The table has an HNSW index (cosine).
-3. It is a hit if `1 - distance >= threshold`. The default threshold is 0.95, settable per project.
-   The similarity score goes into the response header and the request log.
+   It is a hit when `1 - distance >= threshold`; `hit_count` is incremented. The table has an HNSW
+   cosine index; the equality filters use `ix_semantic_cache_lookup`.
+4. **Hit validity:** a cached answer is returned only if the model that produced it is still one
+   of this request's routing candidates. Candidates have already passed access policy,
+   capability, context-window and cost/latency checks, so a policy change that removes a model
+   also stops its cached answers from being served.
+
+`cache_result` is recorded on the request: `exact` or `semantic` (hit), `miss` (at least one
+layer was consulted and nothing usable was found), `bypass` (caching applied but no layer could
+be consulted: Redis down, or semantic-only with the embedder not ready), or null (caching did
+not apply). The analytics hit rate is `(exact + semantic) / (exact + semantic + miss)`.
+
+If the embedder is still loading or fails, only the semantic layer is skipped
+(`mm_cache_requests_total{layer="semantic",result="unavailable"}`); the exact layer still works.
+
+### 8.4 Hits
+
+- **Non-streaming:** the usual completion body with the cached content and finish reason, the
+  current model ref, `usage` all zero, `modelmesh.cost_usd = "0"`, `modelmesh.attempts = 0` and
+  `modelmesh.cache = {result, similarity, source_request_id}`. Header `X-ModelMesh-Cache`.
+- **Streaming:** role chunk, one content chunk, finish chunk, the usage chunk if
+  `stream_options.include_usage`, then `[DONE]`. The request is logged before the stream is
+  returned.
+- **Accounting:** no provider attempt, no `usage_records` row, `requests.cost_usd = 0`, tokens
+  null, `final_model_id` set to the model that produced the answer.
+- **Limits and budgets:** rate limits (RPM, concurrency) apply to hits like any request; the
+  token pre-charge is settled back to zero. No budget reservation is opened, so a hit is served
+  even when the budget has no room for a provider call.
+
+### 8.5 Store
+
+After a successful provider response (non-streaming after the request log is written; streaming
+after the last content chunk), the answer is stored when the lookup was a `miss`, the finish
+reason is `stop` or `length`, the content is non-empty and the serving model allows caching.
+The exact layer writes `SET ... EX ttl`; the semantic layer inserts a row reusing the embedding
+computed during lookup. Store failures are logged and counted (`mm_dependency_errors_total`),
+never raised. A request that errors or is cancelled mid-stream is never stored.
+
+### 8.6 Embeddings
 
 ```python
 class EmbeddingProvider(Protocol):
-    model_id: str; dimensions: int
+    model_id: str
+    dimensions: int
+    @property
+    def state(self) -> Literal["not_loaded", "loading", "ready", "error"]: ...
+    async def warm_up(self) -> None: ...
     async def embed(self, texts: list[str]) -> list[list[float]]: ...
 ```
 
-fastembed runs in a thread pool (`anyio.to_thread`) so it doesn't block the event loop. The model
-downloads lazily, and the cache is reported as disabled in `/ready` details until the model is
-loaded.
+- `FastEmbedProvider` (default, `MM_EMBEDDING_PROVIDER=fastembed`): `BAAI/bge-small-en-v1.5`,
+  384 dimensions, ONNX on CPU, run in a worker thread. It is loaded in the background at startup
+  (`MM_EMBEDDING_WARMUP`); requests skip the semantic layer until it is `ready`. `fastembed` is
+  the optional `semantic` dependency extra, installed in the Docker image.
+- `HashEmbeddingProvider` (`hash`): a deterministic bag-of-words and trigram hash, used by the
+  test suite. It captures lexical overlap only and is not meant for production.
+- `none` disables the semantic layer.
+- Provider-hosted embeddings (OpenAI, Gemini) are **planned**, not implemented.
+- `/ready` reports `checks.semantic_cache.embedder`; it never fails readiness.
 
-Metrics: `mm_cache_requests_total{layer=exact|semantic,result=hit|miss|bypass}` and
-`mm_cache_similarity` histogram.
+A small probe of the real model on 10 hand-picked pairs (`backend/tests/live/test_fastembed.py`,
+opt-in with `pytest -m embeddings`) gave paraphrases 0.953–0.985, same-template questions with a
+different entity or number 0.779–0.856, and unrelated pairs about 0.40; one embedding took about
+4 ms on the development machine's CPU. That is the basis for the 0.95 default; it is not a measure
+of cache accuracy on real traffic. Numbers and named entities move this model's embeddings
+little, so lowering the threshold raises the risk of serving an answer to a different question.
+
+### 8.7 Invalidation and retention
+
+- `POST /admin/v1/orgs/{org}/cache/purge` (Admin, audited): `organization` bumps the org
+  generation; `project` bumps the project generation; `model` bumps the org generation (exact
+  entries cannot be found by model) and deletes that model's semantic rows. All three delete the
+  matching semantic rows.
+- Expired semantic rows are deleted by the maintenance loop (§7.4) in batches of 5,000.
+- Deleting a model cascades to its semantic rows.
+- If Redis loses its data, the generations restart at 0. Semantic rows written under a higher
+  generation are then unreachable until they expire: answers are lost, never served stale.
+
+Metrics: `mm_cache_requests_total{layer=exact|semantic|all,result=hit|miss|unavailable|bypass}`,
+`mm_cache_similarity` (histogram of semantic hit scores) and
+`mm_cache_semantic_rows_expired_total`.
 
 ## 9. Gateway pipeline
 
@@ -571,13 +652,16 @@ Target order (all phases):
 
 ```
 Authenticate → Validate → Idempotency → RenderPrompt → AssignExperiment → Route
-  → CacheLookup → Admit(limits+budget) → Execute(reliability) → Settle → CacheStore
-  → Persist → Respond
+  → Admit(limits) → CacheLookup → Admit(budget) → Execute(reliability) → Settle
+  → Persist → CacheStore → Respond
 ```
 
-**Implemented (Phase 3):** `ChatCompletionService` (`app/gateway/service.py`) runs
-Authenticate → Validate → Idempotency → Route → Execute → usage and cost → Persist → Respond.
-The other steps are inserted by later phases. The steps are small methods on one service rather
+**Implemented (Phases 3–5):** `ChatCompletionService` (`app/gateway/service.py`) runs
+Authenticate → Validate → Idempotency → Route → Admit(rate limits) → CacheLookup →
+Admit(budget, per candidate) → Execute → usage and cost → Settle → Persist → CacheStore →
+Respond. Rate limits run before the cache lookup so that hits count against RPM and
+concurrency; the budget is opened only on a miss, because a hit costs nothing. RenderPrompt and
+AssignExperiment arrive in Phase 7. The steps are small methods on one service rather
 than separate step objects: with this few steps, one explicit method body is easier to follow,
 and the steps it delegates to (router, executor, request log, idempotency store) are each
 unit-tested on their own.

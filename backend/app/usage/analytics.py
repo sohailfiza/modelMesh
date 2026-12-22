@@ -173,7 +173,10 @@ async def overview(session: AsyncSession, filters: Filters, window: Window) -> d
                 .filter(r.status == "success")
                 .label("p95_latency"),
                 func.count().filter(r.cache_result.in_(("exact", "semantic"))).label("cache_hits"),
-                func.count().filter(r.cache_result.is_not(None)).label("cache_lookups"),
+                # Bypassed requests (cache unavailable) are not lookups and do not dilute the rate.
+                func.count()
+                .filter(r.cache_result.in_(("miss", "exact", "semantic")))
+                .label("cache_lookups"),
                 func.count().filter(r.fallback_used.is_(True)).label("fallbacks"),
             ).where(*where)
         )
@@ -201,7 +204,7 @@ async def overview(session: AsyncSession, filters: Filters, window: Window) -> d
         "output_tokens": int(totals.output_tokens),
         "cost_usd": str(Decimal(totals.cost_usd)),
         "estimated_usage_requests": totals.estimated_usage,
-        # None until a cache layer records lookups (Phase 5), never a made-up zero.
+        # None when no request was eligible for the cache in the window, never a made-up zero.
         "cache_hit_rate": (totals.cache_hits / totals.cache_lookups)
         if totals.cache_lookups
         else None,

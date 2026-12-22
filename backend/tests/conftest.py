@@ -65,6 +65,8 @@ def make_settings(**overrides: Any) -> Settings:
         "database_pool_size": 5,
         # Tests drive budget maintenance directly; no background task racing assertions.
         "maintenance_enabled": False,
+        # Lexical test embedder: deterministic, no model download. FastEmbed has its own test.
+        "embedding_provider": "hash",
     }
     base.update(overrides)
     return Settings(**base)

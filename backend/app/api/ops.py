@@ -57,6 +57,8 @@ async def ready(request: Request) -> JSONResponse:
 
     # Configuration only: provider reachability is tracked by circuit breakers, not probed here.
     checks["providers"] = {"status": "ok", "configured": state.providers.names()}
+    # Informational: without a ready embedder the semantic cache is bypassed, never an outage.
+    checks["semantic_cache"] = {"status": "ok", "embedder": state.gateway.cache.embedder_state()}
 
     db_ok = (
         checks["database"]["status"] == "ok" and checks.get("migrations", {}).get("status") == "ok"

@@ -21,6 +21,9 @@ x-backend-env: &backend-env
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
   GEMINI_BASE_URL: ${GEMINI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
   MOCK_PROVIDER_ENABLED: ${MOCK_PROVIDER_ENABLED:-}
+  CACHE_DEFAULT_MODE: ${CACHE_DEFAULT_MODE:-exact}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fastembed}
+  EMBEDDING_CACHE_DIR: /data/fastembed
 
 services:
   postgres:
@@ -65,6 +68,9 @@ services:
     environment: *backend-env
     ports:
       - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+    volumes:
+      # The local embedding model (~130 MB) is downloaded on first start and kept here.
+      - embeddings:/data/fastembed
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -73,3 +79,4 @@ services:
 
 volumes:
   pgdata:
+  embeddings:

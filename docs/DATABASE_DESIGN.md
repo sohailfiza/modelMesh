@@ -315,13 +315,21 @@ details}}`), `judge jsonb` (model, prompt version, rubric hash), `created_at`.
 
 ### 3.9 Caching, jobs, audit
 
-**semantic_cache_entries**: `id`, `organization_id`, `namespace bytea`, `context_hash bytea`,
-`embedding vector(384)`, `embedding_model`, `query_text_hash`, `response jsonb`, `source_request_id`,
-`hit_count`, `expires_at`, `created_at`.
-- B-tree index on `(organization_id, namespace, context_hash)` and HNSW index on `embedding
-  vector_cosine_ops`.
-- The vector dimension is fixed per embedding model. Changing the model needs a migration that
-  adds a new column or table, which is documented as such.
+**semantic_cache_entries** (migration 0004; needs the `vector` extension, which the migration
+creates): `id`, `organization_id FK CASCADE`, `project_id FK CASCADE`, `namespace bytea`
+(32-byte SHA-256), `context_hash bytea`, `embedding vector(384)`, `embedding_model`,
+`requested_model`, `model_id FK models CASCADE` (the model that produced the answer),
+`response jsonb` (content, finish reason, model, provider, original token counts),
+`source_request_id` (no FK: request rows follow their own retention), `hit_count`,
+`expires_at`, `created_at`.
+- Indexes: `(organization_id, namespace, context_hash)` for the equality filters, HNSW on
+  `embedding vector_cosine_ops`, `(expires_at)` for the expiry sweep and `(project_id)` for
+  project purges.
+- The query text itself is not stored, only its embedding and the response.
+- The vector dimension is fixed per embedding model. Changing to a model with a different
+  dimension needs a migration; rows also carry `embedding_model`, so a same-dimension model change
+  simply stops matching old rows.
+- Downgrading migration 0004 drops the table but leaves the `vector` extension installed.
 
 **jobs**: `id`, `kind`, `payload jsonb`, `status CHECK IN
 ('queued','running','retry','succeeded','failed','cancelled')`, `priority`, `run_after`,

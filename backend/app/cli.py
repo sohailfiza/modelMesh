@@ -88,7 +88,10 @@ async def _budgets_maintenance() -> int:
     finally:
         await redis.close()
         await db.dispose()
-    print(f"budgets: {result.expired} reservations expired, {result.reconciled} budgets reconciled")
+    print(
+        f"budgets: {result.expired} reservations expired, {result.reconciled} budgets "
+        f"reconciled; cache: {result.cache_rows_expired} expired semantic rows deleted"
+    )
     return 0
 
 

@@ -10,16 +10,20 @@ WORKDIR /app
 
 FROM base AS build
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra semantic --no-install-project
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra semantic
 
 FROM base AS runtime
-RUN groupadd --system app && useradd --system --gid app --home /app app
+RUN groupadd --system app && useradd --system --gid app --home /app app \
+    && mkdir -p /data/fastembed && chown app:app /data/fastembed
 COPY --from=build --chown=app:app /app /app
-ENV PATH="/app/.venv/bin:$PATH"
+# /app is read-only for the app user; the model downloader's caches go to the embeddings volume.
+ENV PATH="/app/.venv/bin:$PATH" \
+    HF_HOME=/data/fastembed/.hf \
+    XDG_CACHE_HOME=/data/fastembed/.cache
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \

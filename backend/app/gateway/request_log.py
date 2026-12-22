@@ -75,6 +75,8 @@ class RequestLogEntry:
     cached_input_tokens: int | None = None
     usage_source: str | None = None
     cost_usd: Decimal | None = None
+    cache_result: str | None = None
+    cache_similarity: float | None = None
     routing_decision: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     attempts: list[AttemptRecord] = field(default_factory=list)
@@ -117,6 +119,8 @@ class RequestLogWriter:
                         cached_input_tokens=e.cached_input_tokens,
                         usage_source=e.usage_source,
                         cost_usd=e.cost_usd,
+                        cache_result=e.cache_result,
+                        cache_similarity=e.cache_similarity,
                         routing_decision=e.routing_decision,
                         metadata_=e.metadata,
                     )

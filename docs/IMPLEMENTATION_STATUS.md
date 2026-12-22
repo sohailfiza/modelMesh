@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 4)_
+_Last updated: 2026-12-22 (end of Phase 5)_
 
 Legend:
 - ✅ implemented and tested
@@ -17,8 +17,9 @@ Legend:
 | 2: Provider infrastructure | ✅ (details below) |
 | 3: Gateway, routing, reliability | ✅ (details below) |
 | 4: Usage, cost, rate limits, budgets | ✅ (details below) |
-| 5: Caching | next |
-| 6–9 | 📐 |
+| 5: Caching | ✅ (details below) |
+| 6: Evaluation | next |
+| 7–9 | 📐 |
 
 ## Phase 1: Backend foundation
 
@@ -226,6 +227,69 @@ Full description: [COST_ACCOUNTING.md](COST_ACCOUNTING.md).
   concurrency test that held a stream open never overlapped. The test now uses concurrent slow
   requests. Real-socket streaming is covered separately.
 
+## Phase 5: Caching
+
+Design and behavior: [LLD §8](LLD.md#8-caching), [ADR-0009](adr/0009-semantic-cache.md).
+
+| Item | Status | Notes |
+|---|---|---|
+| Exact cache (Redis) | ✅ | Key covers messages and every generation parameter; namespace covers org, project, requested model, routing policy id + version, strategy and org/project generations. Deterministic requests only by default (`temperature 0` or `seed`). |
+| Semantic cache (pgvector) | ✅ | Migration `0004` (`vector` extension, HNSW cosine index). Only the final user message is compared; everything else must match exactly. Default threshold 0.95. |
+| Embedding abstraction | 🟡 | `FastEmbedProvider` (default, `BAAI/bge-small-en-v1.5`, local, loaded in the background at startup) and `HashEmbeddingProvider` (tests). OpenAI/Gemini embeddings ⏳. |
+| Hit safety | ✅ | A hit is served only if the producing model is still a routing candidate. Semantic matching is off for sampled, `json_schema`, image or non-user-final requests and with `exact_output_required`. |
+| Streaming | ✅ | Misses are stored after the stream completes; hits are replayed as SSE. |
+| Accounting | ✅ | Hits: no attempt, no usage row, cost 0, `cache_result` + `cache_similarity` on the request. Rate limits apply to hits; budgets do not (nothing is reserved). |
+| Configuration | ✅ | Platform → org `settings.cache` → project `settings.cache` → request `modelmesh.cache`; validated on write. Per-model opt-out via `models.metadata.cache_enabled = false`. |
+| Invalidation | ✅ | `POST /orgs/{id}/cache/purge` (organization / project / model; Admin; audited). Generation bump for exact entries, row deletion for semantic. Expired semantic rows deleted by the maintenance loop. |
+| Degradation | ✅ | Redis down → `bypass`; embedder loading or failed → exact layer only; store failures logged and counted, never raised. `/ready` reports the embedder state without failing. |
+| Metrics | ✅ | `mm_cache_requests_total{layer,result}`, `mm_cache_similarity`, `mm_cache_semantic_rows_expired_total`; analytics `cache_hit_rate` from persisted rows. |
+
+### Verification (local, 2026-12-22)
+
+- `pytest`: full suite **454 passed** (11 opt-in tests deselected: 3 live-provider, 8
+  embedding), branch coverage **94 %**. New: 21 unit tests (keys, eligibility, settings, test
+  embedder) and 19 integration tests (exact and semantic hits, streaming replay, tenant and
+  project isolation, model opt-out, rate limits on hits, budgets skipped on hits, hit-rate
+  analytics, threshold, `exact_output_required`, embedder unavailable, expiry, purge scopes and
+  RBAC, settings validation, Redis down → bypass).
+- Opt-in `pytest -m embeddings` with the real model: 8 passed. On those 10 hand-picked pairs,
+  paraphrases scored 0.953–0.985, same-template questions with a different entity or number
+  0.779–0.856, unrelated pairs about 0.40; one embedding took about 4 ms on the development
+  machine's CPU. This is a sanity check for the default threshold, not a measure of cache
+  accuracy.
+- `ruff check`, `ruff format --check` and `mypy --strict` (`app` + `tests`): clean.
+- Migration `0004`: upgrade, `alembic check` (no drift), downgrade and re-upgrade on a scratch DB.
+- Docker Compose smoke test (rebuilt image, real FastEmbed model):
+  - `migrate` ran `0004`; the model downloaded into the `embeddings` volume on first start and
+    was ready about 2 s after a restart.
+  - With the org in semantic mode: miss → exact hit (cost 0) → paraphrase served as a semantic
+    hit at similarity 0.968; "Convert 10 miles…" and "Convert 20 miles…" were both misses.
+  - A streaming request was replayed from the cache; a project purge deleted 3 semantic rows and
+    the next request missed; metrics and the analytics hit rate matched the requests made.
+- **Not verified:** hit rates and lookup latency on realistic traffic (Phase 9 benchmark), HNSW
+  behavior at large row counts, semantic accuracy beyond the small probe.
+
+### Deviations from the Phase 0 design
+
+| Design said | Implemented | Why |
+|---|---|---|
+| Namespace by `provider/model` and one org generation | Requested model + routing policy id/version + strategy + org and project generations | A cached answer must not outlive a routing change; project purges in O(1) |
+| Cache lookup before admission | Rate limits before the lookup, budget after it | Hits still count against RPM and concurrency; a hit reserves no budget |
+| Embedder "disabled until loaded" in `/ready` | `checks.semantic_cache.embedder` = `not_loaded` / `loading` / `ready` / `error` | More useful to operators; never fails readiness |
+| OpenAI/Gemini embedding providers | Not implemented | The local model covers the no-paid-keys requirement; providers can be added behind the protocol |
+
+### Problems found and fixed during Phase 5
+
+- **Cache hits were logged with `cost_usd = NULL`.** Settlement recomputed the cost from usage
+  rows (none on a hit) and overwrote the known 0. Found by the integration test; settlement now
+  keeps a hit's cost.
+- **`budget_fail_open` could not be set through the API.** Phase 4 read the setting, but the
+  organization settings allow-list did not include it. It is now accepted and validated as a
+  boolean, alongside `cache`.
+- **Embedding model failed to download in the container.** The image's home directory is not
+  writable by the app user and the Hugging Face client writes its state there. `HF_HOME` and
+  `XDG_CACHE_HOME` now point at the `embeddings` volume.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -243,7 +307,7 @@ Full description: [COST_ACCOUNTING.md](COST_ACCOUNTING.md).
 | Pricing registry, cost calculation, recalculation (5.5) | ✅ | 3–4 |
 | Usage records + `GET /v1/usage` + analytics (5.5) | ✅ | 4 |
 | Redis rate limiting and budget reservations (5.6) | ✅ | 4 |
-| Exact + semantic cache (5.7) | 📐 | 5 |
+| Exact + semantic cache (5.7) | ✅ (local embeddings; provider embeddings ⏳) | 5 |
 | Evaluation engine + LLM-as-a-judge (5.8) | 📐 | 6 |
 | Experiments, prompt management, feedback (5.9, 5.10) | 📐 | 7 |
 | Dashboard (7) | 📐 | 8 |

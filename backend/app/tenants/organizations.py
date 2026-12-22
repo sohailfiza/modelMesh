@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import record_audit
+from app.caching.schemas import validate_cache_settings
 from app.core.db_errors import is_unique_violation
 from app.core.errors import ConflictError, InvalidRequestError, NotFoundError, PermissionDeniedError
 from app.core.ids import uuid7
@@ -20,8 +23,27 @@ from app.tenants.rbac import Role
 from app.tenants.schemas import MemberOut, OrganizationUpdate
 from app.tenants.slugs import slugify
 
-# Org settings keys accepted in Phase 1. Later phases extend this list with validated schemas.
-ALLOWED_ORG_SETTINGS = frozenset({"payload_logging", "retention_days", "redis_failure_mode"})
+# Org settings keys accepted through the API. Keys with a schema are validated on write.
+ALLOWED_ORG_SETTINGS = frozenset(
+    {"payload_logging", "retention_days", "redis_failure_mode", "budget_fail_open", "cache"}
+)
+
+
+def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Validate the keys that have a schema (shared by organization and project settings)."""
+    out = dict(settings)
+    if "cache" in out:
+        try:
+            out["cache"] = validate_cache_settings(out["cache"])
+        except ValidationError as exc:
+            raise InvalidRequestError(
+                f"Invalid settings.cache: {exc.errors()[0]['msg']}.", param="settings.cache"
+            ) from exc
+    if "budget_fail_open" in out and not isinstance(out["budget_fail_open"], bool):
+        raise InvalidRequestError(
+            "settings.budget_fail_open must be a boolean.", param="settings.budget_fail_open"
+        )
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,8 +153,9 @@ class OrganizationService:
                 raise InvalidRequestError(
                     f"Unknown settings: {', '.join(sorted(unknown))}.", param="settings"
                 )
-            changes["settings"] = {"from": org.settings, "to": patch.settings}
-            org.settings = {**org.settings, **patch.settings}
+            new = validate_settings(patch.settings)
+            changes["settings"] = {"from": org.settings, "to": new}
+            org.settings = {**org.settings, **new}
         if changes:
             record_audit(
                 self.session,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -56,10 +57,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reconcile_interval_s=settings.budget_reconcile_interval_s,
             )
             maintenance.start()
+        embedder = app.state.gateway.cache.embedder
+        warmup: asyncio.Task[None] | None = None
+        if embedder is not None and settings.embedding_warmup:
+            # Loads in the background; requests bypass the semantic cache until it is ready.
+            warmup = asyncio.create_task(embedder.warm_up())
         log.info("startup", env=settings.env, version=settings.version)
         try:
             yield
         finally:
+            if warmup is not None and not warmup.done():
+                warmup.cancel()
             if maintenance is not None:
                 await maintenance.stop()
             await app.state.providers.aclose()

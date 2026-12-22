@@ -92,6 +92,7 @@ class ResolvedPolicy:
     retry: dict[str, Any] = field(default_factory=dict)
     allow_client_override: bool = False
     scope: str = "platform"  # platform | organization | project | builtin
+    version: int = 0  # routing_policies.version; part of the response-cache namespace
 
 
 @dataclass(frozen=True, slots=True)

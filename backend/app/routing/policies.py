@@ -76,6 +76,7 @@ def policy_from_row(row: RoutingPolicy) -> ResolvedPolicy:
         retry=dict(row.retry or {}),
         allow_client_override=row.allow_client_override,
         scope=scope,
+        version=row.version,
     )
 
 

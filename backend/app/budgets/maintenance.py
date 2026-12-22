@@ -1,4 +1,5 @@
-"""Periodic budget maintenance: expire abandoned reservations and reconcile Redis with Postgres.
+"""Periodic maintenance: expire abandoned budget reservations, reconcile Redis budget counters
+with Postgres, and delete expired semantic cache rows.
 
 Both jobs are idempotent and safe to run on every replica at once: expiry is an atomic Lua step
 per reservation (only one replica wins it), and reconciliation writes the same Postgres-derived
@@ -19,10 +20,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.budgets.manager import BudgetManager, BudgetSpec
+from app.caching.store import SemanticCache
 from app.core.time import utcnow
 from app.database.models import BudgetAllocation, BudgetReservation
 from app.observability.logging import get_logger
-from app.observability.metrics import BUDGET_RESERVATIONS_EXPIRED, DEPENDENCY_ERRORS
+from app.observability.metrics import (
+    BUDGET_RESERVATIONS_EXPIRED,
+    CACHE_STORE_ROWS_EXPIRED,
+    DEPENDENCY_ERRORS,
+)
 
 log = get_logger("modelmesh.budgets.maintenance")
 
@@ -31,6 +37,7 @@ log = get_logger("modelmesh.budgets.maintenance")
 class MaintenanceResult:
     expired: int = 0
     reconciled: int = 0
+    cache_rows_expired: int = 0
 
 
 async def expire_reservations(
@@ -83,6 +90,8 @@ async def run_once(
     result.expired = await expire_reservations(manager, sessionmaker)
     if reconcile:
         result.reconciled = await reconcile_budgets(manager, sessionmaker)
+    result.cache_rows_expired = await SemanticCache(sessionmaker).delete_expired()
+    CACHE_STORE_ROWS_EXPIRED.inc(result.cache_rows_expired)
     return result
 
 

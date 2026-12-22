@@ -1,6 +1,7 @@
 """Import every ORM model so ``Base.metadata`` is complete (used by Alembic and tests)."""
 
 from app.database.models.audit import AuditLog
+from app.database.models.cache import SemanticCacheEntry
 from app.database.models.catalog import LLMModel, ModelPricing, Provider
 from app.database.models.policies import AccessPolicy, RoutingPolicy
 from app.database.models.requests import RequestAttempt, RequestLog
@@ -38,6 +39,7 @@ __all__ = [
     "RequestAttempt",
     "RequestLog",
     "RoutingPolicy",
+    "SemanticCacheEntry",
     "UsageRecord",
     "User",
 ]
@@ -55,6 +57,7 @@ TENANT_SCOPED_TABLES = frozenset(
         "budget_allocations",
         "budget_reservations",
         "budget_alerts",
+        "semantic_cache_entries",
     }
 )
 # Tables with a nullable organization_id: NULL = platform-wide row, otherwise tenant-owned.

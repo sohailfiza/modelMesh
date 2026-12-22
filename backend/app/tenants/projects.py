@@ -15,7 +15,7 @@ from app.core.ids import uuid7
 from app.core.pagination import Page, decode_cursor, encode_cursor
 from app.core.time import utcnow
 from app.database.models import Project
-from app.tenants.organizations import require_role
+from app.tenants.organizations import require_role, validate_settings
 from app.tenants.principals import OrgAccess
 from app.tenants.rbac import Role
 from app.tenants.schemas import ProjectCreate, ProjectOut, ProjectUpdate
@@ -58,7 +58,7 @@ class ProjectService:
             organization_id=access.organization_id,
             name=body.name,
             slug=body.slug or slugify(body.name),
-            settings=body.settings,
+            settings=validate_settings(body.settings),
         )
         self.session.add(project)
         record_audit(
@@ -92,8 +92,9 @@ class ProjectService:
             changes["name"] = {"from": project.name, "to": patch.name}
             project.name = patch.name
         if patch.settings is not None:
-            changes["settings"] = {"from": project.settings, "to": patch.settings}
-            project.settings = patch.settings
+            new = validate_settings(patch.settings)
+            changes["settings"] = {"from": project.settings, "to": new}
+            project.settings = new
         if changes:
             record_audit(
                 self.session,

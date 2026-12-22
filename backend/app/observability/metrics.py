@@ -94,3 +94,17 @@ BUDGET_RESERVATIONS_EXPIRED = Counter(
 COST_USD = Counter(
     "mm_cost_usd_total", "Estimated spend in USD (from usage records).", ["provider", "model"]
 )
+CACHE_REQUESTS = Counter(
+    "mm_cache_requests_total",
+    "Response cache lookups by layer (exact | semantic | all) and result "
+    "(hit | miss | unavailable | bypass).",
+    ["layer", "result"],
+)
+CACHE_SIMILARITY = Histogram(
+    "mm_cache_similarity",
+    "Cosine similarity of semantic cache hits.",
+    buckets=(0.5, 0.8, 0.85, 0.9, 0.93, 0.95, 0.97, 0.98, 0.99, 0.995, 1.0),
+)
+CACHE_STORE_ROWS_EXPIRED = Counter(
+    "mm_cache_semantic_rows_expired_total", "Expired semantic cache rows deleted by maintenance."
+)

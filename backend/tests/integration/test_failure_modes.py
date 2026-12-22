@@ -105,3 +105,32 @@ async def test_request_deadline(app: FastAPI, client: httpx.AsyncClient) -> None
             )
     assert resp.status_code == 504
     assert resp.json()["error"]["code"] in {"deadline_exceeded", "provider_timeout"}
+
+
+async def test_cache_is_bypassed_without_redis(
+    app: FastAPI, client: httpx.AsyncClient, redis_down_client: httpx.AsyncClient
+) -> None:
+    from sqlalchemy import select
+
+    from app.catalog.sync import sync_catalog
+    from app.database.models import RequestLog
+
+    async with app.state.db.sessionmaker() as s:
+        await sync_catalog(s)
+    tenant = await create_tenant(app, client, "acme")
+    key = await create_api_key(client, tenant)
+    resp = await redis_down_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "mock/echo",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+        },
+        headers={"Authorization": f"Bearer {key['key']}"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["X-ModelMesh-Cache"] == "bypass"
+    async with app.state.db.sessionmaker() as s:
+        row = await s.scalar(select(RequestLog).where(RequestLog.organization_id == tenant.org_id))
+    assert row is not None
+    assert row.cache_result == "bypass"

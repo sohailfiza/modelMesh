@@ -23,6 +23,12 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.28",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "prometheus-client>=0.21",
+    "pgvector>=0.5.1",
+]
+
+[project.optional-dependencies]
+semantic = [
+    "fastembed>=0.10.0",
 ]
 
 [dependency-groups]
@@ -76,8 +82,9 @@ testpaths = ["tests"]
 markers = [
     "integration: needs PostgreSQL and Redis",
     "live: calls real provider APIs (needs keys, costs money)",
+    "embeddings: downloads and runs the local FastEmbed model (~130 MB, free, no keys)",
 ]
-addopts = "-m 'not live'"
+addopts = "-m 'not live and not embeddings'"
 
 [tool.coverage.run]
 source = ["app"]

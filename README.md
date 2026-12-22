@@ -12,14 +12,15 @@ Anthropic and Google Gemini. Planned capabilities:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phases 0–4 complete.** Implemented so far:
+> **Status: Phases 0–5 complete.** Implemented so far:
 > - auth, tenancy, RBAC and the audit log
 > - OpenAI, Anthropic and Gemini adapters (mock-tested; not yet run against the live APIs)
 > - the unified chat API with streaming
 > - deterministic routing, retries, circuit breakers and fallback
 > - usage and cost accounting, Redis rate limits, budget reservations, and analytics
+> - exact (Redis) and semantic (pgvector + local embeddings) response caching
 >
-> Caching, evaluation, experiments, the dashboard and full tracing are not built yet. See
+> Evaluation, experiments, the dashboard and full tracing are not built yet. See
 > [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): only capabilities marked ✅
 > there exist.
 
@@ -32,6 +33,10 @@ docker compose exec -e MODELMESH_ADMIN_PASSWORD='choose-a-long-password' \
     api python -m app.cli create-admin --email you@example.com --org-name "My Org"
 curl localhost:8000/ready
 ```
+
+On first start the API downloads the local embedding model for the semantic cache (about
+130 MB, into the `embeddings` volume). Requests are served meanwhile; only semantic caching waits
+for the model (`/ready` shows `checks.semantic_cache.embedder`).
 
 Create a project and an API key through the admin API (`POST /admin/v1/auth/login`, then
 `POST /admin/v1/orgs/{org_id}/projects` and `.../projects/{id}/api-keys`), and call the gateway.

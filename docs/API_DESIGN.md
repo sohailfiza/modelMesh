@@ -61,8 +61,8 @@ passed through verbatim: they are logged in redacted form and summarized in `mes
 | `Idempotency-Key` | in | Duplicate-request protection, non-streaming only |
 | `traceparent` | in/out | W3C trace context |
 | `X-ModelMesh-Provider`, `X-ModelMesh-Model` | out | The model that actually answered |
-| `X-ModelMesh-Cache` | out | `miss` \| `exact` \| `semantic` \| `bypass` *(Phase 5; not sent yet)* |
-| `X-ModelMesh-Attempts` | out | Number of provider attempts |
+| `X-ModelMesh-Cache` | out | `miss` \| `exact` \| `semantic` \| `bypass`; absent when caching does not apply to the request |
+| `X-ModelMesh-Attempts` | out | Number of provider attempts (`0` for a cache hit) |
 | `X-ModelMesh-Route` | out | Routing strategy plus a short explanation (≤ 256 chars) |
 | `X-ModelMesh-Budget-Warning` | out | Set when a budget's spend is at or above its lowest warning threshold, e.g. `project/monthly used=0.83` |
 | `X-ModelMesh-Idempotent-Replay` | out | `true` when the response is a stored idempotent replay |
@@ -77,8 +77,8 @@ passed through verbatim: they are logged in redacted form and summarized in `mes
 
 ### `POST /v1/chat/completions`
 
-> Status: **implemented** (Phase 3), except `modelmesh.cache` (Phase 5) and `modelmesh.prompt`
-> (Phase 7), which are rejected as unknown fields until then. Requires the `chat` scope.
+> Status: **implemented** (Phases 3–5), except `modelmesh.prompt` (Phase 7), which is rejected as
+> an unknown field until then. Requires the `chat` scope.
 
 The body is OpenAI-compatible, plus an optional `modelmesh` extension object. With OpenAI SDKs,
 pass it through `extra_body`.
@@ -125,6 +125,11 @@ and budget reservations rely on that bound.
 `allow_client_override`; otherwise the request fails with `400 strategy_override_not_allowed`. Constraints in a request can only **tighten** policy constraints, never
 loosen them.
 
+**Caching (`modelmesh.cache`):** `mode` (`off` | `exact` | `semantic`) and `ttl_s` override the
+project and organization settings for this request; `exact_output_required: true` disables the
+semantic layer only. By default only deterministic requests (`temperature: 0` or a `seed`) are
+cached, and only by exact match. The rules are in LLD §8.
+
 **When `prompt` is given:** the prompt's rendered messages come first, then any `messages` from
 the request are appended. The resolved `prompt_version_id` is recorded.
 
@@ -146,14 +151,19 @@ the request are appended. The resolved `prompt_version_id` is recorded.
   "modelmesh": {
     "request_id": "0193f2c4-...",
     "provider": "openai",
-    "cache": "miss",
     "attempts": 1,
+    "fallback": false,
     "cost_usd": "0.0001146",
     "usage_source": "provider",
-    "route": {"strategy": "explicit", "explanation": "requested model eligible"}
+    "route": {"strategy": "explicit", "explanation": "requested model eligible"},
+    "cache": {"result": "miss"}
   }
 }
 ```
+
+`modelmesh.cache` is present only when caching applied. On a hit it is
+`{"result": "exact" | "semantic", "similarity": 0.9731, "source_request_id": "..."}`; `usage` is
+all zero, `cost_usd` is `"0"` and `attempts` is `0`, because no provider was called.
 
 `modelmesh.route` carries the full candidate and rejection list only when `modelmesh.debug=true`
 and the key has the `debug` scope.
@@ -166,6 +176,8 @@ and the key has the `debug` scope.
 - A failure after streaming has started sends one `data: {"error": {...}}` event and closes the
   stream.
 - A heartbeat comment (`: ping`) goes out every 15 s while the gateway waits for a provider.
+- A cache hit is replayed as a role chunk, one content chunk, the finish chunk, the usage chunk
+  (if requested) and `[DONE]`.
 
 ### `GET /v1/models`
 
@@ -306,7 +318,7 @@ Status: access policies, routing policies (tenant and platform) and simulate are
 | `GET /orgs/{org_id}/analytics/cost?group_by=...` | V |
 | `GET /orgs/{org_id}/analytics/latency` (p50/p95/p99 by model) | V |
 | `GET /system/health` (breaker states, provider availability, queue depth) | V (P for global) |
-| `POST /orgs/{org_id}/cache/purge` `{scope: org\|project\|model, id?}` | A |
+| `POST /orgs/{org_id}/cache/purge` `{scope: organization\|project\|model, id?}` → `{scope, id, semantic_rows_deleted}` | A |
 | `GET /orgs/{org_id}/audit-logs` | A |
 
 `analytics/overview` returns totals for:
@@ -320,9 +332,16 @@ Status: access policies, routing policies (tenant and platform) and simulate are
 Every figure is computed from persisted rows, and the query window is echoed in the response.
 
 Status: requests list and detail and the four analytics endpoints are implemented (Phase 4).
-`cache_hit_rate` is `null` until the cache layer records lookups (Phase 5). The request detail
-has no payload yet (opt-in payload logging is Phase 9). `system/health`, `cache/purge` and
-`audit-logs` are not implemented yet.
+`cache_hit_rate` is `(exact + semantic hits) / (hits + misses)` over requests that were eligible
+for the cache; it is `null` when there were none. Bypassed requests (cache unavailable) are not
+counted. Latency and cost figures include cache hits, as clients saw them. `cache/purge` is
+implemented (Phase 5, audited as `cache.purge`). The request detail has no payload yet (opt-in
+payload logging is Phase 9). `system/health` and `audit-logs` are not implemented yet.
+
+Organization and project `settings.cache` (`mode`, `ttl_s`, `semantic_threshold`,
+`semantic_max_temperature`, `exact_allow_sampling`) are validated on write; an invalid value is
+`400` with `param: "settings.cache"`. Organization settings also accept `budget_fail_open`
+(boolean).
 
 ### Prompts
 

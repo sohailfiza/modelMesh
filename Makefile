@@ -8,7 +8,7 @@ help: ## Show targets
 
 .PHONY: install
 install: ## Install backend dependencies (Python 3.12 via uv)
-	cd $(BACKEND) && uv sync
+	cd $(BACKEND) && uv sync --extra semantic
 
 .PHONY: infra
 infra: ## Start Postgres and Redis only

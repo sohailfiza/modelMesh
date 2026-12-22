@@ -29,10 +29,20 @@ class RoutingOptions(BaseModel):
     fallback: bool | None = None
 
 
+class CacheOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["off", "exact", "semantic"] | None = None
+    ttl_s: Annotated[int, Field(ge=1, le=7 * 86_400)] | None = None
+    # True: never answer from the semantic cache (approximate matches), exact cache still allowed.
+    exact_output_required: bool = False
+
+
 class ModelMeshOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     routing: RoutingOptions | None = None
+    cache: CacheOptions | None = None
     metadata: dict[Annotated[str, Field(max_length=64)], MetadataValue] | None = None
     debug: bool = False
 

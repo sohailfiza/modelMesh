@@ -1,8 +1,9 @@
 """Chat completion orchestration (LLD §9).
 
-validate -> idempotency -> route -> rate limits -> execute (budget reservation per candidate,
-retry / breaker / fallback) -> usage & cost -> settle limits and budget -> request log -> respond.
-Caching (Phase 5) and prompt rendering / experiments (Phase 7) slot in between these steps.
+validate -> idempotency -> route -> rate limits -> response cache (a hit returns here, with no
+provider call, usage or budget reservation) -> execute (budget reservation per candidate, retry /
+breaker / fallback) -> usage & cost -> settle limits and budget -> request log -> cache store ->
+respond. Prompt rendering and experiments (Phase 7) slot in before routing.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ import anyio
 
 from app.billing.pricing import compute_cost
 from app.billing.tokens import estimate_input_tokens, estimate_text_tokens
+from app.caching.service import CacheLookup, ResponseCache
+from app.caching.store import CachedResponse
 from app.catalog.snapshot import CatalogCache, ModelEntry
 from app.core.errors import (
     AppError,
@@ -57,6 +60,7 @@ from app.providers.errors import ProviderError
 from app.providers.schemas import (
     Capability,
     ChatRequest,
+    FinishReason,
     StreamAccumulator,
     StreamDelta,
     Usage,
@@ -114,6 +118,7 @@ class _Prepared:
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     limits: Admission | None = None
     budget: BudgetSession | None = None
+    cache: CacheLookup | None = None
     settled: bool = False
 
 
@@ -174,6 +179,7 @@ class ChatCompletionService:
         request_log: RequestLogWriter,
         idempotency: IdempotencyStore,
         admission: AdmissionControl,
+        cache: ResponseCache | None = None,
     ) -> None:
         self._settings = settings
         self._catalog = catalog
@@ -183,6 +189,7 @@ class ChatCompletionService:
         self._request_log = request_log
         self._idempotency = idempotency
         self._admission = admission
+        self._cache = cache
 
     # --- shared preparation ---------------------------------------------------------------
 
@@ -251,23 +258,108 @@ class ChatCompletionService:
         prep.retry = RetryPolicy.from_settings(self._settings).with_overrides(decision.policy.retry)
         return decision
 
-    async def _admit(self, prep: _Prepared) -> None:
-        """Rate limits, then a budget session whose ``admit`` the executor calls per candidate.
-        Runs after routing so the token pre-charge uses the chosen model's output cap."""
+    async def _admit_limits(self, prep: _Prepared) -> None:
+        """Rate limits apply to every request, cache hits included. Runs after routing so the
+        token pre-charge uses the chosen model's output cap (a hit settles it back to zero)."""
         assert prep.decision is not None
-        p = prep.ctx.principal
         prep.limits = await self._admission.admit_limits(
-            p,
+            prep.ctx.principal,
             end_user=prep.body.user,
             member=str(prep.ctx.request_id),
             tokens=prep.est_input_tokens + prep.decision.primary.max_output_tokens,
         )
+
+    async def _open_budget(self, prep: _Prepared) -> None:
+        """A budget session whose ``admit`` the executor calls per candidate. Only requests that
+        will call a provider open one: a cache hit costs nothing and reserves nothing."""
         prep.budget = await self._admission.budget_session(
-            p,
+            prep.ctx.principal,
             request_id=prep.ctx.request_id,
             est_input_tokens=prep.est_input_tokens,
             deadline_s=self._deadline(prep) - time.monotonic(),
         )
+
+    # --- response cache -------------------------------------------------------------------
+
+    async def _cache_lookup(self, prep: _Prepared) -> tuple[CachedResponse, Candidate] | None:
+        if self._cache is None:
+            return None
+        assert prep.decision is not None
+        lookup = await self._cache.lookup(prep.body, prep.ctx.principal, prep.decision)
+        prep.cache = lookup
+        e = prep.entry
+        e.cache_result = lookup.result
+        if lookup.hit is None:
+            return None
+        cand = next(c for c in prep.decision.candidates if c.model.id == lookup.hit.model_id)
+        e.cache_similarity = lookup.similarity
+        e.final_provider = cand.model.provider
+        e.final_model_id = cand.model.id
+        e.cost_usd = Decimal(0)
+        return lookup.hit, cand
+
+    async def _cache_store(
+        self,
+        prep: _Prepared,
+        cand: Candidate,
+        content: str,
+        finish: FinishReason | None,
+        usage: Usage,
+    ) -> None:
+        if self._cache is None or prep.cache is None or finish is None:
+            return
+        await self._cache.store(
+            prep.cache,
+            principal=prep.ctx.principal,
+            requested_model=prep.body.model,
+            model=cand.model,
+            value=CachedResponse(
+                content=content,
+                finish_reason=finish.value,
+                model_id=cand.model.id,
+                model_ref=cand.model.ref,
+                provider=cand.model.provider,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                source_request_id=prep.ctx.request_id,
+            ),
+        )
+
+    def _cache_block(self, prep: _Prepared, hit: CachedResponse | None = None) -> dict[str, Any]:
+        lookup = prep.cache
+        if lookup is None or lookup.result is None:
+            return {}
+        block: dict[str, Any] = {"result": lookup.result}
+        if hit is not None:
+            block["similarity"] = round(lookup.similarity or 0.0, 4)
+            block["source_request_id"] = str(hit.source_request_id)
+        return {"cache": block}
+
+    def _hit_modelmesh(
+        self, prep: _Prepared, cand: Candidate, hit: CachedResponse
+    ) -> dict[str, Any]:
+        assert prep.decision is not None
+        return {
+            "request_id": str(prep.ctx.request_id),
+            "provider": cand.model.provider,
+            "attempts": 0,
+            "fallback": False,
+            "cost_usd": "0",
+            "usage_source": None,
+            "route": prep.decision.to_dict(verbose=prep.verbose_route),
+            **self._cache_block(prep, hit),
+        }
+
+    def _hit_headers(self, prep: _Prepared, cand: Candidate) -> dict[str, str]:
+        assert prep.decision is not None
+        assert prep.cache is not None
+        return {
+            "X-ModelMesh-Provider": cand.model.provider,
+            "X-ModelMesh-Model": cand.model.ref,
+            "X-ModelMesh-Attempts": "0",
+            "X-ModelMesh-Route": _route_header(prep.decision),
+            "X-ModelMesh-Cache": str(prep.cache.result),
+        }
 
     def _execution_error(self, prep: _Prepared, exc: ExecutionFailedError) -> AppError:
         prep.entry.attempts = exc.attempts
@@ -300,6 +392,7 @@ class ChatCompletionService:
             "cost_usd": str(cost) if cost is not None else None,
             "usage_source": usage.source,
             "route": prep.decision.to_dict(verbose=prep.verbose_route),
+            **self._cache_block(prep),
         }
 
     def _headers(self, prep: _Prepared, cand: Candidate, attempts: int) -> dict[str, str]:
@@ -313,6 +406,8 @@ class ChatCompletionService:
         warning = prep.budget.warning_header() if prep.budget is not None else None
         if warning:
             headers["X-ModelMesh-Budget-Warning"] = warning
+        if prep.entry.cache_result is not None:
+            headers["X-ModelMesh-Cache"] = prep.entry.cache_result
         return headers
 
     def _record_usage(self, prep: _Prepared, cand: Candidate, usage: Usage) -> Decimal | None:
@@ -386,7 +481,10 @@ class ChatCompletionService:
         e = prep.entry
         self._add_billed_failures(prep)
         costs = [u.cost_usd for u in e.usage if u.cost_usd is not None]
-        e.cost_usd = sum(costs, Decimal(0)) if costs else None
+        if costs:
+            e.cost_usd = sum(costs, Decimal(0))
+        elif prep.cache is None or prep.cache.hit is None:
+            e.cost_usd = None  # a cache hit keeps its known cost of 0
         if prep.limits is not None:
             tokens = sum(u.input_tokens + u.output_tokens for u in e.usage)
             await self._admission.limiter.settle(prep.limits, tokens)
@@ -441,7 +539,11 @@ class ChatCompletionService:
                 )
         try:
             decision = await self._route(prep)
-            await self._admit(prep)
+            await self._admit_limits(prep)
+            cached = await self._cache_lookup(prep)
+            if cached is not None:
+                return await self._complete_from_cache(prep, fp, *cached)
+            await self._open_budget(prep)
             assert prep.budget is not None
             try:
                 result = await self._executor.complete(
@@ -480,13 +582,38 @@ class ChatCompletionService:
             self._headers(prep, cand, attempts),
         )
         await self._finish(prep)
-        if ctx.idempotency_key:
+        await self._cache_store(prep, cand, resp.content, resp.finish_reason, usage)
+        await self._idempotent_complete(prep, fp, response)
+        return response
+
+    async def _idempotent_complete(
+        self, prep: _Prepared, fp: str, response: GatewayResponse
+    ) -> None:
+        if prep.ctx.idempotency_key:
             await self._idempotency.complete(
-                p.organization_id,
-                ctx.idempotency_key,
+                prep.ctx.principal.organization_id,
+                prep.ctx.idempotency_key,
                 fp,
                 StoredResponse(response.status_code, response.body, response.headers),
             )
+
+    async def _complete_from_cache(
+        self, prep: _Prepared, fp: str, hit: CachedResponse, cand: Candidate
+    ) -> GatewayResponse:
+        response = GatewayResponse(
+            completion_body(
+                completion_id=f"chatcmpl-{prep.ctx.request_id.hex}",
+                created=int(time.time()),
+                model=cand.model.ref,
+                content=hit.content,
+                finish=FinishReason(hit.finish_reason),
+                usage=Usage(input_tokens=0, output_tokens=0),
+                modelmesh=self._hit_modelmesh(prep, cand, hit),
+            ),
+            self._hit_headers(prep, cand),
+        )
+        await self._finish(prep)
+        await self._idempotent_complete(prep, fp, response)
         return response
 
     def _deadline(self, prep: _Prepared) -> float:
@@ -510,7 +637,11 @@ class ChatCompletionService:
         prep = self._begin(body, ctx)
         try:
             decision = await self._route(prep)
-            await self._admit(prep)
+            await self._admit_limits(prep)
+            cached = await self._cache_lookup(prep)
+            if cached is not None:
+                return await self._stream_from_cache(prep, *cached)
+            await self._open_budget(prep)
             assert prep.budget is not None
             try:
                 start = await self._executor.start_stream(
@@ -532,6 +663,45 @@ class ChatCompletionService:
         return GatewayStream(
             self._stream_events(prep, start, attempts),
             {**self._headers(prep, start.candidate, attempts), "Cache-Control": "no-cache"},
+        )
+
+    async def _stream_from_cache(
+        self, prep: _Prepared, hit: CachedResponse, cand: Candidate
+    ) -> GatewayStream:
+        """Replay a cached answer as an SSE stream. The request is logged before the stream is
+        returned: nothing about it depends on the client reading the body."""
+        cid = f"chatcmpl-{prep.ctx.request_id.hex}"
+        created = int(time.time())
+        model = cand.model.ref
+
+        def chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
+            return sse(
+                chunk_body(
+                    completion_id=cid, created=created, model=model, delta=delta, finish=finish
+                )
+            )
+
+        frames = [
+            chunk({"role": "assistant", "content": ""}),
+            chunk({"content": hit.content}),
+            chunk({}, finish_reason(FinishReason(hit.finish_reason))),
+        ]
+        if prep.body.stream_options and prep.body.stream_options.include_usage:
+            final = chunk_body(completion_id=cid, created=created, model=model, delta={})
+            final["choices"] = []
+            final["usage"] = usage_body(Usage(input_tokens=0, output_tokens=0))
+            final["modelmesh"] = self._hit_modelmesh(prep, cand, hit)
+            frames.append(sse(final))
+        frames.append(SSE_DONE)
+        prep.entry.ttft_ms = int((time.monotonic() - prep.started) * 1000)
+        await self._finish(prep)
+
+        async def replay() -> AsyncIterator[bytes]:
+            for frame in frames:
+                yield frame
+
+        return GatewayStream(
+            replay(), {**self._hit_headers(prep, cand), "Cache-Control": "no-cache"}
         )
 
     async def _stream_events(
@@ -570,6 +740,7 @@ class ChatCompletionService:
             usage = settle_usage(acc.usage, prep.canonical, acc.text)
             self._record_usage(prep, cand, usage)
             await self._settle(prep)
+            await self._cache_store(prep, cand, acc.text, acc.finish_reason, usage)
             cost = prep.entry.cost_usd
             if include_usage:
                 final = chunk_body(completion_id=cid, created=created, model=model, delta={})
