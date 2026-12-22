@@ -73,6 +73,25 @@ async def _sync_catalog() -> int:
     return 0
 
 
+async def _budgets_maintenance() -> int:
+    from app.budgets.maintenance import run_once
+    from app.budgets.manager import BudgetManager
+    from app.core.redis import RedisClient
+
+    settings = get_settings()
+    db = Database(settings)
+    redis = RedisClient(settings)
+    try:
+        result = await run_once(
+            BudgetManager(redis, db.sessionmaker), db.sessionmaker, reconcile=True
+        )
+    finally:
+        await redis.close()
+        await db.dispose()
+    print(f"budgets: {result.expired} reservations expired, {result.reconciled} budgets reconciled")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="modelmesh")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -80,11 +99,16 @@ def main(argv: list[str] | None = None) -> int:
     admin.add_argument("--email", required=True)
     admin.add_argument("--org-name", help="Also create an organization owned by this user")
     sub.add_parser("sync-catalog", help="Insert missing providers, models and prices")
+    sub.add_parser(
+        "budgets-maintenance", help="Expire abandoned reservations and reconcile budget counters"
+    )
     args = parser.parse_args(argv)
     if args.command == "create-admin":
         return asyncio.run(_create_admin(args.email, args.org_name))
     if args.command == "sync-catalog":
         return asyncio.run(_sync_catalog())
+    if args.command == "budgets-maintenance":
+        return asyncio.run(_budgets_maintenance())
     return 1
 
 

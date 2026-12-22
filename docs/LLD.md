@@ -476,6 +476,30 @@ between reconciliation corrections.
 Warning thresholds such as 50/80/100 % are recorded the first time each is crossed in a period
 (using `HSETNX`). Each crossing emits an audit event and a metric.
 
+### 7.4 Implementation notes (Phase 4)
+
+What was built differs from §6–7.3 in these places. The full description is in
+[COST_ACCOUNTING.md](COST_ACCOUNTING.md).
+
+- **Token estimation** is `chars / 4` plus per-message overhead for every provider. `tiktoken` is
+  not used: estimates only feed upper-bound reservations and are replaced by provider usage at
+  settlement.
+- **Price refresh** uses the catalog snapshot's TTL cache (10 s) plus in-process invalidation on
+  admin writes, not Redis pub/sub. A replica sees another replica's price change within the TTL.
+- **Admission order:** route first (in memory), then rate limits, so the TPM pre-charge uses the
+  chosen model's output cap. The budget reservation is made by an executor hook before each
+  candidate. That gives budget-aware fallback: an unaffordable candidate is skipped (`skipped_budget`)
+  rather than failing the request.
+- **Reservations never shrink** before settlement, because a failed attempt may already have been
+  billed.
+- **Missing budget hashes** are seeded from Postgres inside the reserve path (Lua returns
+  "needs seed", the gateway seeds with `HSETNX`, then retries).
+- **Rate limits during a Redis outage** fall back to a per-process implementation of the same
+  algorithm. Budgets fail closed for hard budgets unless the organization sets
+  `budget_fail_open`.
+- **Maintenance** (reaper every 30 s, reconcile every 5 min) runs as an asyncio task in the API
+  process until the Phase 6 job queue exists.
+
 ## 8. Caching
 
 ### 8.1 Eligibility

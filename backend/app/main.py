@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import admin, gateway, ops
 from app.api.errors import install_error_handlers
+from app.budgets.maintenance import MaintenanceLoop
 from app.core.redis import RedisClient
 from app.core.settings import Settings, get_settings
 from app.database.session import Database
@@ -46,10 +47,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings, app.state.db, app.state.redis, app.state.providers
         )
         app.state.expected_revision = expected_migration_head()
+        maintenance: MaintenanceLoop | None = None
+        if settings.maintenance_enabled:
+            maintenance = MaintenanceLoop(
+                app.state.gateway.admission.budgets,
+                app.state.db.sessionmaker,
+                reaper_interval_s=settings.budget_reaper_interval_s,
+                reconcile_interval_s=settings.budget_reconcile_interval_s,
+            )
+            maintenance.start()
         log.info("startup", env=settings.env, version=settings.version)
         try:
             yield
         finally:
+            if maintenance is not None:
+                await maintenance.stop()
             await app.state.providers.aclose()
             await app.state.redis.close()
             await app.state.db.dispose()

@@ -53,6 +53,13 @@ class PermissionDeniedError(AppError):
     default_message = "You do not have permission to perform this action."
 
 
+class BudgetExceededError(AppError):
+    status_code = 402
+    error_type = "budget_exceeded_error"
+    default_code = "budget_exceeded"
+    default_message = "A hard budget limit has been reached."
+
+
 class NotFoundError(AppError):
     status_code = 404
     error_type = "not_found_error"

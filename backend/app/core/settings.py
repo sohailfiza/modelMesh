@@ -101,6 +101,17 @@ class Settings(BaseSettings):
     idempotency_ttl_s: int = Field(default=86_400, ge=60)
     idempotency_lock_ttl_s: int = Field(default=600, ge=10)
 
+    # --- Rate limits and budgets (LLD §7) ---
+    rate_limits_enabled: bool = True
+    limit_cache_ttl_s: float = Field(default=5.0, ge=0)
+    concurrency_lease_s: int = Field(default=600, ge=10)
+    budget_cache_ttl_s: float = Field(default=5.0, ge=0)
+    budget_reservation_grace_s: float = Field(default=60.0, ge=0)
+    # Background maintenance (reservation reaper, budget reconciliation) inside the API process.
+    maintenance_enabled: bool = True
+    budget_reaper_interval_s: float = Field(default=30.0, gt=0)
+    budget_reconcile_interval_s: float = Field(default=300.0, gt=0)
+
     # --- Observability --------------------------------------------------------------------
     log_level: str = "INFO"
     log_json: bool = True

@@ -52,7 +52,21 @@ async def test_sync_catalog_is_idempotent(app: FastAPI, session: AsyncSession) -
     assert set(providers) == {"openai", "anthropic", "gemini", "mock"}
     models = len((await session.scalars(select(LLMModel))).all())
     prices = len((await session.scalars(select(ModelPricing))).all())
-    assert models == prices > 0
+    # Every model is priced; gemini-3.8-flash seeds two versions (an introductory price and the
+    # announced standard price that takes over at a fixed date).
+    assert prices == models + 1
+    gemini = (
+        await session.scalars(
+            select(ModelPricing)
+            .join(LLMModel, LLMModel.id == ModelPricing.model_id)
+            .where(LLMModel.name == "gemini-3.8-flash")
+            .order_by(ModelPricing.version)
+        )
+    ).all()
+    assert [p.version for p in gemini] == [1, 2]
+    assert gemini[0].effective_to == gemini[1].effective_from
+    assert gemini[1].effective_to is None
+    assert all(p.source_url and p.as_of for p in gemini)
     # An admin edit survives a re-sync, and nothing is duplicated.
     echo = await session.scalar(select(LLMModel).where(LLMModel.name == "echo"))
     assert echo is not None
@@ -64,3 +78,11 @@ async def test_sync_catalog_is_idempotent(app: FastAPI, session: AsyncSession) -
     assert (
         await session.scalar(select(LLMModel.status).where(LLMModel.name == "echo")) == "disabled"
     )
+
+
+@pytest.mark.usefixtures("cli_env")
+async def test_budgets_maintenance_command(
+    app: FastAPI, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert await cli._budgets_maintenance() == 0
+    assert "reservations expired" in capsys.readouterr().out

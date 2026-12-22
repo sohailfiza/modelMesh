@@ -1,4 +1,5 @@
-"""Persists one ``requests`` row plus its ``request_attempts`` in a single transaction.
+"""Persists one ``requests`` row with its ``request_attempts``, ``usage_records``, budget
+reservation outcome and budget alerts in a single transaction (DATABASE_DESIGN §5).
 
 Prompt and completion text is never stored here (payload logging is opt-in, Phase 9).
 A failed write is logged and counted but does not fail the client response: the provider has
@@ -12,15 +13,39 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.database.models import RequestAttempt, RequestLog
+from app.audit.service import SYSTEM_ACTOR, record_audit
+from app.budgets.manager import Reservation
+from app.core.time import utcnow
+from app.database.models import (
+    BudgetAlert,
+    BudgetReservation,
+    RequestAttempt,
+    RequestLog,
+    UsageRecord,
+)
 from app.observability.logging import get_logger
 from app.observability.metrics import REQUEST_LOG_FAILURES
 from app.reliability.executor import AttemptRecord
 
 log = get_logger("modelmesh.gateway.request_log")
+
+
+@dataclass(slots=True)
+class UsageRow:
+    provider: str
+    model_id: uuid.UUID | None
+    input_tokens: int
+    output_tokens: int
+    usage_source: str
+    cost_usd: Decimal | None
+    pricing_id: uuid.UUID | None
+    attempt_id: uuid.UUID | None = None
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -53,6 +78,8 @@ class RequestLogEntry:
     routing_decision: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     attempts: list[AttemptRecord] = field(default_factory=list)
+    usage: list[UsageRow] = field(default_factory=list)
+    reservation: Reservation | None = None
 
 
 class RequestLogWriter:
@@ -113,9 +140,73 @@ class RequestLogWriter:
                     )
                     for a in e.attempts
                 )
+                await session.flush()  # attempts before usage rows that reference them
+                await self._add_usage_and_budget(session, e)
                 await session.commit()
             return True
         except (SQLAlchemyError, OSError) as exc:
             REQUEST_LOG_FAILURES.inc()
             log.error("request_log_write_failed", request_id=str(e.id), error=type(exc).__name__)
             return False
+
+    @staticmethod
+    async def _add_usage_and_budget(session: AsyncSession, e: RequestLogEntry) -> None:
+        session.add_all(
+            UsageRecord(
+                request_id=e.id,
+                attempt_id=u.attempt_id,
+                organization_id=e.organization_id,
+                project_id=e.project_id,
+                api_key_id=e.api_key_id,
+                provider=u.provider,
+                model_id=u.model_id,
+                input_tokens=u.input_tokens,
+                output_tokens=u.output_tokens,
+                cached_input_tokens=u.cached_input_tokens,
+                cache_write_tokens=u.cache_write_tokens,
+                usage_source=u.usage_source,
+                pricing_id=u.pricing_id,
+                cost_usd=u.cost_usd,
+            )
+            for u in e.usage
+        )
+        r = e.reservation
+        if r is None or not r.active or r.status is None:
+            return
+        session.add(
+            BudgetReservation(
+                id=r.request_id,
+                organization_id=e.organization_id,
+                request_id=e.id,
+                budget_ids=r.budget_ids,
+                estimated_cost=r.estimated_cost,
+                actual_cost=r.actual_cost,
+                status=r.status,
+                settled_at=utcnow(),
+            )
+        )
+        for c in r.crossings:
+            # Redis HSETNX already makes crossings unique; ON CONFLICT covers reconciliation
+            # resets that clear the Redis markers.
+            stmt = pg_insert(BudgetAlert).values(
+                budget_id=c.budget.id,
+                organization_id=e.organization_id,
+                period_key=c.period_key,
+                threshold=c.threshold,
+                spent_at_crossing=c.spent_usd,
+            )
+            await session.execute(stmt.on_conflict_do_nothing())
+            record_audit(
+                session,
+                actor=SYSTEM_ACTOR,
+                action="budget.threshold_crossed",
+                organization_id=e.organization_id,
+                target_type="budget",
+                target_id=c.budget.id,
+                changes={
+                    "period": c.period_key,
+                    "threshold": str(c.threshold),
+                    "spent_usd": str(c.spent_usd),
+                    "limit_usd": str(c.budget.limit_usd),
+                },
+            )

@@ -1,35 +1,242 @@
 {
-  "_comment": "Seed catalog loaded by `python -m app.cli sync-catalog`. Inserts missing rows only; it never overwrites admin edits. Mock-model prices are SYNTHETIC, chosen so routing strategies can be demonstrated and tested; they are not real prices.",
+  "_comment": "Seed catalog loaded by `python -m app.cli sync-catalog`. Inserts missing rows only; it never overwrites admin edits. Mock-model prices are SYNTHETIC, chosen so routing strategies can be demonstrated and tested. Real-model prices and limits were taken from each vendor's official pricing / model pages on the as_of date and must be re-checked before relying on them; correct them with a new price version.",
   "providers": [
-    {"slug": "openai", "display_name": "OpenAI"},
-    {"slug": "anthropic", "display_name": "Anthropic"},
-    {"slug": "gemini", "display_name": "Google Gemini"},
-    {"slug": "mock", "display_name": "Mock (built-in, no network)"}
+    {
+      "slug": "openai",
+      "display_name": "OpenAI"
+    },
+    {
+      "slug": "anthropic",
+      "display_name": "Anthropic"
+    },
+    {
+      "slug": "gemini",
+      "display_name": "Google Gemini"
+    },
+    {
+      "slug": "mock",
+      "display_name": "Mock (built-in, no network)"
+    }
   ],
   "models": [
-    {"provider": "mock", "name": "echo", "provider_model_id": "echo",
-     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
-     "default_max_output_tokens": 1024,
-     "pricing": {"input_per_mtok": "0.10", "output_per_mtok": "0.40", "notes": "synthetic"}},
-    {"provider": "mock", "name": "lorem", "provider_model_id": "lorem",
-     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
-     "default_max_output_tokens": 1024,
-     "pricing": {"input_per_mtok": "0.15", "output_per_mtok": "0.60", "notes": "synthetic"}},
-    {"provider": "mock", "name": "json", "provider_model_id": "json",
-     "capabilities": ["chat", "streaming", "json_mode", "json_schema"], "context_window": 32768,
-     "max_output_tokens": 4096, "default_max_output_tokens": 1024,
-     "pricing": {"input_per_mtok": "0.20", "output_per_mtok": "0.80", "notes": "synthetic"}},
-    {"provider": "mock", "name": "slow", "provider_model_id": "lorem+latency-300ms+tpt-10ms",
-     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
-     "default_max_output_tokens": 256,
-     "pricing": {"input_per_mtok": "0.50", "output_per_mtok": "1.00", "notes": "synthetic"}},
-    {"provider": "mock", "name": "flaky", "provider_model_id": "echo+fail-rate-0.3",
-     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
-     "default_max_output_tokens": 1024,
-     "pricing": {"input_per_mtok": "0.60", "output_per_mtok": "1.20", "notes": "synthetic"}},
-    {"provider": "mock", "name": "down", "provider_model_id": "echo+error-503",
-     "capabilities": ["chat", "streaming"], "context_window": 32768, "max_output_tokens": 4096,
-     "default_max_output_tokens": 1024,
-     "pricing": {"input_per_mtok": "1.00", "output_per_mtok": "2.00", "notes": "synthetic"}}
+    {
+      "provider": "mock",
+      "name": "echo",
+      "provider_model_id": "echo",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 1024,
+      "pricing": {
+        "input_per_mtok": "0.10",
+        "output_per_mtok": "0.40",
+        "notes": "synthetic"
+      }
+    },
+    {
+      "provider": "mock",
+      "name": "lorem",
+      "provider_model_id": "lorem",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 1024,
+      "pricing": {
+        "input_per_mtok": "0.15",
+        "output_per_mtok": "0.60",
+        "notes": "synthetic"
+      }
+    },
+    {
+      "provider": "mock",
+      "name": "json",
+      "provider_model_id": "json",
+      "capabilities": [
+        "chat",
+        "streaming",
+        "json_mode",
+        "json_schema"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 1024,
+      "pricing": {
+        "input_per_mtok": "0.20",
+        "output_per_mtok": "0.80",
+        "notes": "synthetic"
+      }
+    },
+    {
+      "provider": "mock",
+      "name": "slow",
+      "provider_model_id": "lorem+latency-300ms+tpt-10ms",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 256,
+      "pricing": {
+        "input_per_mtok": "0.50",
+        "output_per_mtok": "1.00",
+        "notes": "synthetic"
+      }
+    },
+    {
+      "provider": "mock",
+      "name": "flaky",
+      "provider_model_id": "echo+fail-rate-0.3",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 1024,
+      "pricing": {
+        "input_per_mtok": "0.60",
+        "output_per_mtok": "1.20",
+        "notes": "synthetic"
+      }
+    },
+    {
+      "provider": "mock",
+      "name": "down",
+      "provider_model_id": "echo+error-503",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_output_tokens": 1024,
+      "pricing": {
+        "input_per_mtok": "1.00",
+        "output_per_mtok": "2.00",
+        "notes": "synthetic"
+      }
+    },
+    {
+      "provider": "openai",
+      "name": "gpt-5.4-mini",
+      "provider_model_id": "gpt-5.4-mini",
+      "capabilities": [
+        "chat",
+        "streaming",
+        "json_mode",
+        "json_schema"
+      ],
+      "context_window": 400000,
+      "max_output_tokens": 128000,
+      "default_max_output_tokens": 4096,
+      "metadata": {
+        "limits_source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+        "limits_as_of": "2026-12-22"
+      },
+      "pricing": {
+        "input_per_mtok": "0.75",
+        "output_per_mtok": "4.50",
+        "source_url": "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+        "as_of": "2026-12-22",
+        "notes": "Cached-input price not confirmed on the as_of date; cached reads are charged at the full input price (over-estimate) until a verified price version is added."
+      }
+    },
+    {
+      "provider": "anthropic",
+      "name": "claude-haiku-5-5",
+      "provider_model_id": "claude-haiku-5-5",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 100000,
+      "max_output_tokens": 128000,
+      "default_max_output_tokens": 4096,
+      "metadata": {
+        "limits_source": "https://platform.claude.com/docs/en/models/overview",
+        "limits_as_of": "2026-12-22",
+        "context_window_note": "The model accepts 1M tokens, but prompts over 100K tokens are billed at a higher tier that the pricing registry does not model, so the catalog caps the context window at 100K."
+      },
+      "pricing": {
+        "input_per_mtok": "0.10",
+        "output_per_mtok": "0.50",
+        "cached_input_per_mtok": "0.01",
+        "cache_write_per_mtok": "0.125",
+        "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "as_of": "2026-12-22",
+        "notes": "Prompts up to 100K tokens. cache_write is the 5-minute cache write price; 1-hour writes cost more and are not modeled."
+      }
+    },
+    {
+      "provider": "anthropic",
+      "name": "claude-sonnet-5-6",
+      "provider_model_id": "claude-sonnet-5-6",
+      "capabilities": [
+        "chat",
+        "streaming"
+      ],
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "default_max_output_tokens": 4096,
+      "metadata": {
+        "limits_source": "https://platform.claude.com/docs/en/models/sonnet-5-6/overview",
+        "limits_as_of": "2026-12-22"
+      },
+      "pricing": {
+        "input_per_mtok": "2.00",
+        "output_per_mtok": "10.00",
+        "cached_input_per_mtok": "0.10",
+        "cache_write_per_mtok": "2.50",
+        "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "as_of": "2026-12-22",
+        "notes": "cache_write is the 5-minute cache write price; 1-hour writes cost more and are not modeled."
+      }
+    },
+    {
+      "provider": "gemini",
+      "name": "gemini-3.8-flash",
+      "provider_model_id": "gemini-3.8-flash",
+      "capabilities": [
+        "chat",
+        "streaming",
+        "json_mode",
+        "json_schema"
+      ],
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "default_max_output_tokens": 4096,
+      "metadata": {
+        "limits_source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash",
+        "limits_as_of": "2026-12-22",
+        "notes": "Thinking tokens are billed as output and count toward the output limit."
+      },
+      "pricing": [
+        {
+          "input_per_mtok": "0.75",
+          "output_per_mtok": "3.75",
+          "cached_input_per_mtok": "0.075",
+          "effective_to": "2027-01-01T00:00:00Z",
+          "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+          "as_of": "2026-12-22",
+          "notes": "Introductory price through 2026-12-31. Context-cache storage (per token-hour) is not modeled."
+        },
+        {
+          "input_per_mtok": "1.50",
+          "output_per_mtok": "7.50",
+          "cached_input_per_mtok": "0.15",
+          "effective_from": "2027-01-01T00:00:00Z",
+          "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+          "as_of": "2026-12-22",
+          "notes": "Standard price announced for 2027-01-01. Context-cache storage (per token-hour) is not modeled."
+        }
+      ]
+    }
   ]
 }

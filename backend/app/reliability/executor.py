@@ -36,7 +36,7 @@ log = get_logger("modelmesh.reliability.executor")
 class AttemptRecord:
     attempt_no: int
     candidate: Candidate
-    outcome: str  # success | error | skipped_circuit_open
+    outcome: str  # success | error | skipped_circuit_open | skipped_budget
     started_at: datetime
     error_kind: str | None = None
     http_status: int | None = None
@@ -52,7 +52,8 @@ class ExecutionFailedError(Exception):
     def __init__(
         self, reason: str, attempts: list[AttemptRecord], error: ProviderError | None
     ) -> None:
-        self.reason = reason  # all_failed | not_fallback_eligible | deadline | circuit_open
+        # all_failed | not_fallback_eligible | deadline | circuit_open | budget_exceeded
+        self.reason = reason
         self.attempts = attempts
         self.error = error
         super().__init__(reason)
@@ -85,6 +86,9 @@ class StreamStart:
 
 
 RequestBuilder = Callable[[Candidate], ChatRequest]
+# Called before the first attempt on each candidate. False skips the candidate
+# (budget-aware fallback); raising aborts the whole execution.
+AdmitHook = Callable[[Candidate], Awaitable[bool]]
 
 
 class ReliableExecutor:
@@ -124,6 +128,7 @@ class ReliableExecutor:
         *,
         deadline: float,
         retry: RetryPolicy,
+        admit: AdmitHook | None = None,
     ) -> ExecutionResult:
         async def call(cand: Candidate, timeout: ProviderTimeout, remaining: float) -> ChatResponse:
             adapter = self._registry.get(cand.model.provider)
@@ -139,7 +144,7 @@ class ReliableExecutor:
                 ) from exc
 
         response, cand, attempts, provider_s = await self._run(
-            decision, call, deadline=deadline, retry=retry
+            decision, call, deadline=deadline, retry=retry, admit=admit
         )
         await self._stats.record(cand.model.ref, ok=True, latency_ms=provider_s * 1000)
         result = ExecutionResult(response, cand, attempts, provider_s)
@@ -154,6 +159,7 @@ class ReliableExecutor:
         *,
         deadline: float,
         retry: RetryPolicy,
+        admit: AdmitHook | None = None,
     ) -> StreamStart:
         async def call(
             cand: Candidate, timeout: ProviderTimeout, remaining: float
@@ -184,7 +190,7 @@ class ReliableExecutor:
 
         started = self._clock()
         (first, events), cand, attempts, provider_s = await self._run(
-            decision, call, deadline=deadline, retry=retry
+            decision, call, deadline=deadline, retry=retry, admit=admit
         )
         start = StreamStart(cand, attempts, first, events, provider_s, started)
         if start.fallback_used:
@@ -220,8 +226,10 @@ class ReliableExecutor:
         *,
         deadline: float,
         retry: RetryPolicy,
+        admit: AdmitHook | None = None,
     ) -> tuple[T, Candidate, list[AttemptRecord], float]:
         attempts: list[AttemptRecord] = []
+        budget_denied = False
         last_error: ProviderError | None = None
         failed_context: int | None = None
         total = 0
@@ -242,6 +250,16 @@ class ReliableExecutor:
                 attempts.append(
                     AttemptRecord(len(attempts) + 1, cand, "skipped_circuit_open", utcnow())
                 )
+                continue
+            try:
+                admitted = admit is None or await admit(cand)
+            except BaseException:
+                await self._breaker.release(ref)
+                raise
+            if not admitted:
+                await self._breaker.release(ref)
+                attempts.append(AttemptRecord(len(attempts) + 1, cand, "skipped_budget", utcnow()))
+                budget_denied = True
                 continue
 
             for attempt in range(1, retry.max_attempts_per_candidate + 1):
@@ -305,7 +323,8 @@ class ReliableExecutor:
                 return result, cand, attempts, elapsed
 
         if not any_attempted and last_error is None:
-            raise ExecutionFailedError("circuit_open", attempts, None)
+            reason = "budget_exceeded" if budget_denied else "circuit_open"
+            raise ExecutionFailedError(reason, attempts, None)
         if last_error is not None and not last_error.fallback_eligible:
             raise ExecutionFailedError("not_fallback_eligible", attempts, last_error)
         raise ExecutionFailedError("all_failed", attempts, last_error)

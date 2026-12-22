@@ -1,8 +1,8 @@
 """Chat completion orchestration (LLD §9).
 
-validate -> idempotency -> route -> execute (retry / breaker / fallback) -> usage & cost
--> request log -> respond. Budget admission (Phase 4), caching (Phase 5) and prompt rendering /
-experiments (Phase 7) slot in between these steps.
+validate -> idempotency -> route -> rate limits -> execute (budget reservation per candidate,
+retry / breaker / fallback) -> usage & cost -> settle limits and budget -> request log -> respond.
+Caching (Phase 5) and prompt rendering / experiments (Phase 7) slot in between these steps.
 """
 
 from __future__ import annotations
@@ -23,14 +23,16 @@ from app.billing.tokens import estimate_input_tokens, estimate_text_tokens
 from app.catalog.snapshot import CatalogCache, ModelEntry
 from app.core.errors import (
     AppError,
+    BudgetExceededError,
     GatewayTimeoutError,
     InvalidRequestError,
     PermissionDeniedError,
 )
 from app.core.settings import Settings
+from app.gateway.admission import AdmissionControl, BudgetSession
 from app.gateway.errors import execution_error
 from app.gateway.idempotency import IdempotencyStore, StoredResponse, fingerprint
-from app.gateway.request_log import RequestLogEntry, RequestLogWriter
+from app.gateway.request_log import RequestLogEntry, RequestLogWriter, UsageRow
 from app.gateway.responses import (
     SSE_DONE,
     SSE_PING,
@@ -43,6 +45,8 @@ from app.gateway.responses import (
 from app.gateway.schemas import GatewayChatRequest
 from app.observability.logging import get_logger
 from app.observability.metrics import (
+    BUDGET_THRESHOLD_CROSSINGS,
+    COST_USD,
     GATEWAY_OVERHEAD,
     GATEWAY_REQUESTS,
     ROUTING_DECISIONS,
@@ -57,6 +61,7 @@ from app.providers.schemas import (
     StreamDelta,
     Usage,
 )
+from app.rate_limiting.limiter import Admission
 from app.reliability.executor import (
     AttemptRecord,
     ExecutionFailedError,
@@ -107,6 +112,9 @@ class _Prepared:
     verbose_route: bool
     decision: RoutingDecision | None = None
     retry: RetryPolicy = field(default_factory=RetryPolicy)
+    limits: Admission | None = None
+    budget: BudgetSession | None = None
+    settled: bool = False
 
 
 def required_capabilities(body: GatewayChatRequest, canonical: ChatRequest) -> frozenset[str]:
@@ -165,6 +173,7 @@ class ChatCompletionService:
         executor: ReliableExecutor,
         request_log: RequestLogWriter,
         idempotency: IdempotencyStore,
+        admission: AdmissionControl,
     ) -> None:
         self._settings = settings
         self._catalog = catalog
@@ -173,6 +182,7 @@ class ChatCompletionService:
         self._executor = executor
         self._request_log = request_log
         self._idempotency = idempotency
+        self._admission = admission
 
     # --- shared preparation ---------------------------------------------------------------
 
@@ -241,6 +251,35 @@ class ChatCompletionService:
         prep.retry = RetryPolicy.from_settings(self._settings).with_overrides(decision.policy.retry)
         return decision
 
+    async def _admit(self, prep: _Prepared) -> None:
+        """Rate limits, then a budget session whose ``admit`` the executor calls per candidate.
+        Runs after routing so the token pre-charge uses the chosen model's output cap."""
+        assert prep.decision is not None
+        p = prep.ctx.principal
+        prep.limits = await self._admission.admit_limits(
+            p,
+            end_user=prep.body.user,
+            member=str(prep.ctx.request_id),
+            tokens=prep.est_input_tokens + prep.decision.primary.max_output_tokens,
+        )
+        prep.budget = await self._admission.budget_session(
+            p,
+            request_id=prep.ctx.request_id,
+            est_input_tokens=prep.est_input_tokens,
+            deadline_s=self._deadline(prep) - time.monotonic(),
+        )
+
+    def _execution_error(self, prep: _Prepared, exc: ExecutionFailedError) -> AppError:
+        prep.entry.attempts = exc.attempts
+        if exc.reason == "budget_exceeded" and prep.budget is not None and prep.budget.denied:
+            b = prep.budget.denied[0].budget
+            return BudgetExceededError(
+                f"The {b.label} budget (limit {b.limit_usd.normalize()} USD per {b.period}) does "
+                "not have enough left for this request's worst-case cost. Lowering max_tokens "
+                "reduces the amount reserved per request."
+            )
+        return execution_error(exc)
+
     def _build(self, prep: _Prepared) -> Any:
         def build(cand: Candidate) -> ChatRequest:
             return prep.canonical.model_copy(
@@ -265,16 +304,42 @@ class ChatCompletionService:
 
     def _headers(self, prep: _Prepared, cand: Candidate, attempts: int) -> dict[str, str]:
         assert prep.decision is not None
-        return {
+        headers = {
             "X-ModelMesh-Provider": cand.model.provider,
             "X-ModelMesh-Model": cand.model.ref,
             "X-ModelMesh-Attempts": str(attempts),
             "X-ModelMesh-Route": _route_header(prep.decision),
         }
+        warning = prep.budget.warning_header() if prep.budget is not None else None
+        if warning:
+            headers["X-ModelMesh-Budget-Warning"] = warning
+        return headers
 
     def _record_usage(self, prep: _Prepared, cand: Candidate, usage: Usage) -> Decimal | None:
         e = prep.entry
         cost = cost_of(cand.model, usage)
+        attempt = next(
+            (
+                a
+                for a in reversed(e.attempts)
+                if a.candidate is cand and a.outcome != "skipped_budget"
+            ),
+            None,
+        )
+        e.usage.append(
+            UsageRow(
+                provider=cand.model.provider,
+                model_id=cand.model.id,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_input_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                usage_source=usage.source,
+                cost_usd=cost,
+                pricing_id=cand.model.price.pricing_id if cand.model.price else None,
+                attempt_id=attempt.id if attempt is not None else None,
+            )
+        )
         e.final_provider = cand.model.provider
         e.final_model_id = cand.model.id
         e.input_tokens = usage.input_tokens
@@ -290,8 +355,61 @@ class ChatCompletionService:
         )
         return cost
 
+    def _add_billed_failures(self, prep: _Prepared) -> None:
+        """Failed attempts the provider may still have billed (timeouts after sending, stream
+        errors) get an estimated input-only usage row, so spend is not under-counted."""
+        e = prep.entry
+        recorded = {u.attempt_id for u in e.usage}
+        for a in e.attempts:
+            if a.outcome != "error" or not a.possibly_billed or a.id in recorded:
+                continue
+            usage = Usage(input_tokens=prep.est_input_tokens, output_tokens=0, source="estimated")
+            model = a.candidate.model
+            e.usage.append(
+                UsageRow(
+                    provider=model.provider,
+                    model_id=model.id,
+                    input_tokens=usage.input_tokens,
+                    output_tokens=0,
+                    usage_source="estimated",
+                    cost_usd=cost_of(model, usage),
+                    pricing_id=model.price.pricing_id if model.price else None,
+                    attempt_id=a.id,
+                )
+            )
+
+    async def _settle(self, prep: _Prepared) -> None:
+        """Idempotent: each step below is safe to repeat, and ``settled`` is set only at the
+        end so a cancellation part-way through is completed by the ``finally`` path."""
+        if prep.settled:
+            return
+        e = prep.entry
+        self._add_billed_failures(prep)
+        costs = [u.cost_usd for u in e.usage if u.cost_usd is not None]
+        e.cost_usd = sum(costs, Decimal(0)) if costs else None
+        if prep.limits is not None:
+            tokens = sum(u.input_tokens + u.output_tokens for u in e.usage)
+            await self._admission.limiter.settle(prep.limits, tokens)
+        if prep.budget is not None:
+            await prep.budget.finish(e.cost_usd)
+            e.reservation = prep.budget.reservation
+            if e.reservation is not None:
+                for c in e.reservation.crossings:
+                    BUDGET_THRESHOLD_CROSSINGS.labels(
+                        scope=c.budget.scope_type,
+                        period=c.budget.period,
+                        threshold=str(c.threshold),
+                    ).inc()
+        for u in e.usage:
+            if u.cost_usd and u.model_id is not None:
+                COST_USD.labels(provider=u.provider, model=_model_ref(prep, u.model_id)).inc(
+                    float(u.cost_usd)
+                )
+        prep.settled = True
+
     async def _finish(self, prep: _Prepared, *, error: AppError | None = None) -> None:
         e = prep.entry
+        await self._settle(prep)
         total = time.monotonic() - prep.started
         e.latency_ms = int(total * 1000)
         overhead = max(0.0, total - _provider_time_s(e.attempts))
@@ -323,13 +441,18 @@ class ChatCompletionService:
                 )
         try:
             decision = await self._route(prep)
+            await self._admit(prep)
+            assert prep.budget is not None
             try:
                 result = await self._executor.complete(
-                    decision, self._build(prep), deadline=self._deadline(prep), retry=prep.retry
+                    decision,
+                    self._build(prep),
+                    deadline=self._deadline(prep),
+                    retry=prep.retry,
+                    admit=prep.budget.admit,
                 )
             except ExecutionFailedError as exc:
-                prep.entry.attempts = exc.attempts
-                raise execution_error(exc) from exc
+                raise self._execution_error(prep, exc) from exc
         except AppError as err:
             if ctx.idempotency_key:
                 await self._idempotency.release(p.organization_id, ctx.idempotency_key)
@@ -340,7 +463,9 @@ class ChatCompletionService:
         prep.entry.attempts = result.attempts
         prep.entry.fallback_used = result.fallback_used
         usage = settle_usage(resp.usage, prep.canonical, resp.content)
-        cost = self._record_usage(prep, cand, usage)
+        self._record_usage(prep, cand, usage)
+        await self._settle(prep)
+        cost = prep.entry.cost_usd
         attempts = sum(a.outcome in ("success", "error") for a in result.attempts)
         response = GatewayResponse(
             completion_body(
@@ -385,13 +510,18 @@ class ChatCompletionService:
         prep = self._begin(body, ctx)
         try:
             decision = await self._route(prep)
+            await self._admit(prep)
+            assert prep.budget is not None
             try:
                 start = await self._executor.start_stream(
-                    decision, self._build(prep), deadline=self._deadline(prep), retry=prep.retry
+                    decision,
+                    self._build(prep),
+                    deadline=self._deadline(prep),
+                    retry=prep.retry,
+                    admit=prep.budget.admit,
                 )
             except ExecutionFailedError as exc:
-                prep.entry.attempts = exc.attempts
-                raise execution_error(exc) from exc
+                raise self._execution_error(prep, exc) from exc
         except AppError as err:
             await self._finish(prep, error=err)
             raise
@@ -438,7 +568,9 @@ class ChatCompletionService:
                     yield chunk({"content": event.content})
             yield chunk({}, finish_reason(acc.finish_reason))
             usage = settle_usage(acc.usage, prep.canonical, acc.text)
-            cost = self._record_usage(prep, cand, usage)
+            self._record_usage(prep, cand, usage)
+            await self._settle(prep)
+            cost = prep.entry.cost_usd
             if include_usage:
                 final = chunk_body(completion_id=cid, created=created, model=model, delta={})
                 final["choices"] = []
@@ -473,6 +605,13 @@ class ChatCompletionService:
                     prep.entry.status = "cancelled"
                     prep.entry.http_status = 499
                 await self._finish(prep, error=app_error)
+
+
+def _model_ref(prep: _Prepared, model_id: uuid.UUID) -> str:
+    for a in prep.entry.attempts:
+        if a.candidate.model.id == model_id:
+            return a.candidate.model.ref
+    return str(model_id)
 
 
 class _DeadlineError(Exception):

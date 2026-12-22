@@ -75,3 +75,22 @@ CIRCUIT_TRANSITIONS = Counter(
 REQUEST_LOG_FAILURES = Counter(
     "mm_request_log_failures_total", "Request-log writes that failed (response still served)."
 )
+RATE_LIMIT_REJECTIONS = Counter(
+    "mm_rate_limit_rejections_total", "Requests rejected by a rate limit.", ["scope", "limit"]
+)
+BUDGET_REJECTIONS = Counter(
+    "mm_budget_rejections_total",
+    "Candidates or requests denied by a hard budget.",
+    ["scope", "period"],
+)
+BUDGET_THRESHOLD_CROSSINGS = Counter(
+    "mm_budget_threshold_crossings_total",
+    "Budget warning thresholds crossed (once per budget, period and threshold).",
+    ["scope", "period", "threshold"],
+)
+BUDGET_RESERVATIONS_EXPIRED = Counter(
+    "mm_budget_reservations_expired_total", "Reservations released by the reaper after TTL."
+)
+COST_USD = Counter(
+    "mm_cost_usd_total", "Estimated spend in USD (from usage records).", ["provider", "model"]
+)

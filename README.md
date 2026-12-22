@@ -12,10 +12,15 @@ Anthropic and Google Gemini. Planned capabilities:
 - A/B experiments and prompt versioning
 - multi-tenancy and OpenTelemetry observability
 
-> **Status: Phase 1 (backend foundation) complete.** It includes auth, organizations, projects,
-> API keys, RBAC, the audit log, health checks and structured logging. The gateway and the LLM
-> features are not built yet. See
-> [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md). Only capabilities marked ✅
+> **Status: Phases 0–4 complete.** Implemented so far:
+> - auth, tenancy, RBAC and the audit log
+> - OpenAI, Anthropic and Gemini adapters (mock-tested; not yet run against the live APIs)
+> - the unified chat API with streaming
+> - deterministic routing, retries, circuit breakers and fallback
+> - usage and cost accounting, Redis rate limits, budget reservations, and analytics
+>
+> Caching, evaluation, experiments, the dashboard and full tracing are not built yet. See
+> [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): only capabilities marked ✅
 > there exist.
 
 ## Quick start
@@ -38,8 +43,10 @@ curl localhost:8000/v1/chat/completions \
   -d '{"model": "mock/echo", "messages": [{"role": "user", "content": "hello"}]}'
 ```
 
-Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` to enable real providers, then
-register their models with `POST /admin/v1/models`. Real requests are billed by the vendor.
+Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` to enable real providers. The seed
+catalog already contains one or two current models per vendor, with prices sourced from each
+vendor's pricing page (see [Cost accounting](docs/COST_ACCOUNTING.md)); more can be registered
+with `POST /admin/v1/models`. Real requests are billed by the vendor.
 
 See the [Development guide](docs/DEVELOPMENT_GUIDE.md) for the local dev loop, tests and
 troubleshooting.
@@ -55,6 +62,7 @@ troubleshooting.
 - [Provider integration guide](docs/PROVIDER_INTEGRATION.md): adapter contract, error policy, vendor notes, adding a provider
 - [Routing engine](docs/ROUTING_ENGINE.md): policies, filters, strategies, explanations
 - [Reliability](docs/RELIABILITY.md): retries, circuit breaker, fallback, streaming, idempotency
+- [Cost accounting](docs/COST_ACCOUNTING.md): pricing registry, usage records, rate limits, budgets, analytics
 - [Database design](docs/DATABASE_DESIGN.md): schema, ERD, isolation, transactions, retention
 - [API design](docs/API_DESIGN.md): gateway, admin and ops contracts
 - [Architecture decision records](docs/adr/README.md)

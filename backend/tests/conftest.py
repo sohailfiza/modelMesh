@@ -63,6 +63,8 @@ def make_settings(**overrides: Any) -> Settings:
         "refresh_cookie_secure": False,
         "log_level": "WARNING",
         "database_pool_size": 5,
+        # Tests drive budget maintenance directly; no background task racing assertions.
+        "maintenance_enabled": False,
     }
     base.update(overrides)
     return Settings(**base)
@@ -158,6 +160,7 @@ async def _clean_state(request: pytest.FixtureRequest) -> AsyncIterator[None]:
         await redis.client.delete(*keys)
     app.state.gateway.invalidate_caches()
     app.state.gateway.breaker.clear_local()
+    app.state.gateway.admission.limiter.memory.clear()
 
 
 @pytest.fixture

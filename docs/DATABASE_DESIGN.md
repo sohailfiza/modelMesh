@@ -3,7 +3,8 @@
 > Status:
 > - **Implemented:** §3.1 tenancy tables and `audit_logs` (migration `0001`); §3.2 `providers`,
 >   `models` and `model_pricing`, §3.3 `access_policies` and `routing_policies`, and §3.5
->   `requests` and `request_attempts` (migration `0002`).
+>   `requests` and `request_attempts` (migration `0002`); `limit_policies`, §3.4 budget tables and
+>   `usage_records` (migration `0003`).
 > - **Proposals:** every other table. Each arrives with its phase.
 >
 > This document is updated with every migration that changes it.
@@ -164,6 +165,11 @@ int`, `enabled bool`, `description`, timestamps.
 `max_concurrent`, `daily_tokens`, `monthly_tokens` (all `int NULL` = unlimited), timestamps.
 - `UNIQUE(scope_type, scope_id) NULLS NOT DISTINCT`. An `end_user` row with a NULL `scope_id` is
   the per-end-user default.
+- *Implemented differently:* the unique index is `(organization_id, scope_type, scope_id) NULLS NOT
+  DISTINCT`, because per-end-user default rows of different organizations both have a NULL
+  `scope_id`. A `scope_shape` CHECK enforces which columns each scope type sets (global: no org,
+  no scope id; end_user: org, no scope id; others: both). Organization rows store the org id as
+  `scope_id`.
 
 ### 3.4 Budgets
 
@@ -182,6 +188,10 @@ uuid[]`, `estimated_cost`, `actual_cost NULL`, `status CHECK IN
 
 **budget_alerts**: `id`, `budget_id FK`, `period_key`, `threshold`, `spent_at_crossing`,
 `created_at`.
+- *Implemented additions:* `budget_allocations.name` (optional label) and
+  `budget_alerts.organization_id` (tenant scoping without a join). `budget_reservations.id` equals
+  the request id (one reservation per request). Expired reservations, written by the reaper, may
+  have no `requests` row, so `request_id` has no foreign key.
 - `UNIQUE(budget_id, period_key, threshold)`.
 
 ### 3.5 Request log and usage

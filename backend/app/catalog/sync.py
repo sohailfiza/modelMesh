@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -64,25 +65,46 @@ async def sync_catalog(session: AsyncSession, data: dict[str, Any] | None = None
             session.add(model)
             await session.flush()
             result.models_added += 1
-        price = spec.get("pricing")
-        if price and model.id not in priced:
-            session.add(
-                ModelPricing(
-                    model_id=model.id,
-                    version=1,
-                    input_per_mtok=Decimal(price["input_per_mtok"]),
-                    output_per_mtok=Decimal(price["output_per_mtok"]),
-                    cached_input_per_mtok=Decimal(
-                        price.get("cached_input_per_mtok", price["input_per_mtok"])
-                    ),
-                    cache_write_per_mtok=Decimal(
-                        price.get("cache_write_per_mtok", price["input_per_mtok"])
-                    ),
-                    effective_from=utcnow(),
-                    source_url=price.get("source_url"),
-                    notes=price.get("notes"),
-                )
-            )
-            result.prices_added += 1
+        if model.id not in priced:
+            result.prices_added += _add_prices(session, model.id, spec.get("pricing"))
     await session.commit()
     return result
+
+
+def _price_versions(pricing: Any) -> list[dict[str, Any]]:
+    if not pricing:
+        return []
+    return list(pricing) if isinstance(pricing, list) else [pricing]
+
+
+def _add_prices(session: AsyncSession, model_id: Any, pricing: Any) -> int:
+    """Insert a model's seed price versions (oldest first). A version whose window has already
+    ended is skipped, so syncing after a scheduled change still yields a valid history."""
+    now = utcnow()
+    added = 0
+    for spec in _price_versions(pricing):
+        start = datetime.fromisoformat(spec["effective_from"]) if "effective_from" in spec else now
+        end = datetime.fromisoformat(spec["effective_to"]) if "effective_to" in spec else None
+        if end is not None and end <= max(start, now):
+            continue
+        added += 1
+        session.add(
+            ModelPricing(
+                model_id=model_id,
+                version=added,
+                input_per_mtok=Decimal(spec["input_per_mtok"]),
+                output_per_mtok=Decimal(spec["output_per_mtok"]),
+                cached_input_per_mtok=Decimal(
+                    spec.get("cached_input_per_mtok", spec["input_per_mtok"])
+                ),
+                cache_write_per_mtok=Decimal(
+                    spec.get("cache_write_per_mtok", spec["input_per_mtok"])
+                ),
+                effective_from=start,
+                effective_to=end,
+                source_url=spec.get("source_url"),
+                as_of=date.fromisoformat(spec["as_of"]) if "as_of" in spec else None,
+                notes=spec.get("notes"),
+            )
+        )
+    return added

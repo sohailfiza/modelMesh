@@ -1,6 +1,6 @@
 # Implementation Status
 
-_Last updated: 2026-12-22 (end of Phase 3)_
+_Last updated: 2026-12-22 (end of Phase 4)_
 
 Legend:
 - ✅ implemented and tested
@@ -16,8 +16,9 @@ Legend:
 | 1: Backend foundation | ✅ (details below) |
 | 2: Provider infrastructure | ✅ (details below) |
 | 3: Gateway, routing, reliability | ✅ (details below) |
-| 4: Usage, cost, rate limits, budgets | next |
-| 5–9 | 📐 |
+| 4: Usage, cost, rate limits, budgets | ✅ (details below) |
+| 5: Caching | next |
+| 6–9 | 📐 |
 
 ## Phase 1: Backend foundation
 
@@ -114,7 +115,7 @@ These figures are from local runs, not CI.
 |---|---|---|
 | `POST /v1/chat/completions` (JSON + SSE) | ✅ | OpenAI-compatible body plus the `modelmesh` extension. Unknown parameters are rejected. Request IDs, `X-ModelMesh-*` headers, error envelope. |
 | `GET /v1/models` | ✅ | Filtered by provider configuration and access policy; includes aliases |
-| Model registry (providers, models, versioned pricing) | ✅ | Migration `0002`. Admin CRUD. `sync-catalog` seeds the mock models (synthetic prices). **Real vendor models are not seeded yet**: they come with verified pricing in Phase 4 and can be added through the admin API today. |
+| Model registry (providers, models, versioned pricing) | ✅ | Migration `0002`. Admin CRUD. `sync-catalog` seeds the mock models (synthetic prices) and, since Phase 4, sourced real vendor models. |
 | Access policies (org + project) | ✅ | Allow and deny lists for providers and models, cross-provider fallback switch, per-request cost cap. Both levels must permit a model. |
 | Routing policies (project > org > platform) | ✅ | Aliases, `auto`/`default`, constraints, fallback and retry tuning, client override flag |
 | Routing strategies | ✅ | explicit, priority, capability, lowest_cost, lowest_latency, availability, weighted (deterministic). Quality-based routing ⏳ (needs Phase 6 evaluation data). |
@@ -126,8 +127,8 @@ These figures are from local runs, not CI.
 | Streaming failover | ✅ | Retry and fallback before the first event; error event after it; heartbeat; deadline; disconnect → `cancelled` |
 | Idempotency | ✅ | Replay, 409 in progress, 422 key reuse, release on failure, 503 when Redis is down |
 | Request log (`requests`, `request_attempts`) | ✅ | Every request, including routing errors. Tokens, estimated cost, timings, gateway overhead. No prompt or response text. |
-| Cost per request | 🟡 | Computed from the price in force and stored on `requests.cost_usd`. Usage records, aggregation, recalculation and budgets are Phase 4. |
-| Budget-aware fallback | ⏳ | Phase 4 |
+| Cost per request | ✅ | Computed from the price in force; usage records, aggregation, recalculation and budgets added in Phase 4 |
+| Budget-aware fallback | ✅ | Phase 4 |
 
 ### Verification (local, 2026-12-22)
 
@@ -166,6 +167,65 @@ These figures are from local runs, not CI.
   `context_length_exceeded`. The output-limit check now runs first, giving
   `max_tokens_too_large`.
 
+## Phase 4: Usage, cost, rate limits and budgets
+
+Full description: [COST_ACCOUNTING.md](COST_ACCOUNTING.md).
+
+| Item | Status | Notes |
+|---|---|---|
+| Real vendor models with sourced prices | ✅ | `gpt-5.4-mini`, `claude-haiku-5-5`, `claude-sonnet-5-6`, `gemini-3.8-flash`. Each price has `source_url` + `as_of` (2026-12-22). Gemini seeds two versions (introductory price, then the announced 2027-01-01 price). Unconfirmed items are recorded in `notes`: the OpenAI cached-input price is charged at the full input price, Haiku's >100K tier is avoided by capping its context at 100K. **Never called live** (no keys). |
+| Usage records | ✅ | Migration `0003`. One row per billed call; estimated input-only rows for failed attempts that may have been billed; `pricing_id` on every row; `requests.cost_usd` = sum; written in the request-log transaction |
+| Pricing recalculation | ✅ | `POST /admin/v1/pricing/recalculate`. Keeps the first original cost, refreshes request totals, audited. Synchronous, ≤ 500k rows. |
+| Rate limits (RPM, TPM, concurrency, daily/monthly tokens) | ✅ | Global / org / project / API key / end-user scopes. One atomic Lua check-then-apply; TPM and token counters corrected at settlement; per-process fallback during a Redis outage |
+| Budgets (reserve / adjust / settle / release / expire) | ✅ | Org / project / API key; daily / monthly / total; hard or soft; micro-USD Lua; seeded from Postgres; reaper + reconciliation; fail closed on Redis outage unless `budget_fail_open` |
+| Budget-aware fallback | ✅ | Unaffordable candidates are skipped (`skipped_budget`); 402 only when none fits |
+| Warning thresholds | ✅ | `X-ModelMesh-Budget-Warning` header; one `budget_alerts` row + audit entry + metric per threshold per period |
+| `GET /v1/usage` | ✅ | Project-scoped, `usage:read` scope |
+| Admin analytics + request log | ✅ | Overview, usage, cost, latency (percentiles in SQL), request list/detail with cursor pagination; all tenant-scoped |
+| Limits and budgets admin API | ✅ | `GET/PUT /orgs/{id}/limits`, `GET/PUT /limits/global`, budget CRUD + live status |
+| Budget alert notifications (email/webhook) | ⏳ | Alerts are recorded and exported as metrics only |
+
+### Verification (local, 2026-12-22)
+
+- `pytest`: full suite **412 passed** (3 live tests deselected), branch coverage **94 %**. Two
+  tests added afterwards (maintenance loop, `budgets-maintenance` CLI) were run green.
+- Concurrency checks against real Redis:
+  - 100 concurrent admissions against `rpm=25` admitted exactly 25.
+  - 50 concurrent $0.10 reservations against a $1.00 budget admitted exactly 10.
+- `ruff check`, `ruff format --check` and `mypy --strict` (`app` + `tests`): clean.
+- Migration `0003`: upgrade, `alembic check` (no drift), downgrade and re-upgrade verified on a
+  scratch DB.
+- Docker Compose smoke test (rebuilt image):
+  - `migrate` ran `0003` and seeded 4 real models / 5 price versions.
+  - With a $0.0013 daily budget, two `mock/lorem` calls cost $0.0006006 each and the third
+    returned 402.
+  - Budget status reported $0.001202 spent from Redis, with the 50 % alert recorded.
+  - `/v1/usage`, the analytics overview and the cost and threshold metrics returned persisted
+    figures.
+- **Not verified:** real provider calls and prices in practice; rate-limiter accuracy at window
+  boundaries (the Phase 9 benchmark); behavior with several gateway replicas beyond the shared
+  Redis scripts.
+
+### Deviations from the Phase 0 design
+
+| Design said | Implemented | Why |
+|---|---|---|
+| `tiktoken` for OpenAI token estimates | `chars / 4` heuristic for all providers | Estimates only bound reservations; settlement uses provider usage |
+| Pricing refresh via Redis pub/sub | Catalog TTL cache (10 s) + local invalidation | Simpler; bounded staleness across replicas |
+| `limit_policies` unique on `(scope_type, scope_id)` | `(organization_id, scope_type, scope_id)` + shape CHECK | Per-end-user default rows of different orgs both have a NULL `scope_id` |
+| Budget reservation made before execution | Made by an executor hook before each candidate | Enables budget-aware fallback to a cheaper candidate |
+| Reaper / reconcile as worker jobs | asyncio loop in the API process + CLI command | The job queue arrives in Phase 6 |
+| Recalculation returns a job id | Synchronous with a row cap | No job queue yet |
+
+### Problems found and fixed during Phase 4
+
+- **Reservation timing.** Settling inside the streaming generator could be cut short by a client
+  disconnect. Settlement is now idempotent and completes in the shielded `finally` path. Its
+  "done" flag is set last.
+- **Test transport buffering.** httpx's ASGI transport buffers streamed responses, so a
+  concurrency test that held a stream open never overlapped. The test now uses concurrent slow
+  requests. Real-socket streaming is covered separately.
+
 ## Capability matrix (all phases)
 
 | Capability (spec §) | Status | Target phase |
@@ -180,9 +240,9 @@ These figures are from local runs, not CI.
 | Model registry + routing policies and strategies (5.3) | ✅ | 3 |
 | Quality-based routing (backed by eval scores) | 📐 | after 6 |
 | Retry, circuit breaker, fallback, idempotency (5.4) | ✅ | 3 |
-| Pricing registry, cost calculation, recalculation (5.5) | 🟡 registry + per-request cost done; recalculation in 4 | 3–4 |
-| Usage records + `GET /v1/usage` (5.5) | 📐 | 4 |
-| Redis rate limiting and budget reservations (5.6) | 📐 | 4 |
+| Pricing registry, cost calculation, recalculation (5.5) | ✅ | 3–4 |
+| Usage records + `GET /v1/usage` + analytics (5.5) | ✅ | 4 |
+| Redis rate limiting and budget reservations (5.6) | ✅ | 4 |
 | Exact + semantic cache (5.7) | 📐 | 5 |
 | Evaluation engine + LLM-as-a-judge (5.8) | 📐 | 6 |
 | Experiments, prompt management, feedback (5.9, 5.10) | 📐 | 7 |

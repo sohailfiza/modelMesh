@@ -5,6 +5,7 @@ from __future__ import annotations
 from app.core.errors import (
     AppError,
     BadGatewayError,
+    BudgetExceededError,
     GatewayTimeoutError,
     InvalidRequestError,
     RateLimitError,
@@ -21,6 +22,11 @@ def execution_error(exc: ExecutionFailedError) -> AppError:
             code="deadline_exceeded",
         )
     err = exc.error
+    if exc.reason == "budget_exceeded" and err is None:
+        return BudgetExceededError(
+            "Every eligible model would exceed a hard budget limit. Lowering max_tokens reduces "
+            "the amount reserved per request."
+        )
     if err is None:
         return ServiceUnavailableError(
             "All candidate models are temporarily unavailable (circuit open).",

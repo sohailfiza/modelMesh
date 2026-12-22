@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, status
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import CurrentUser, PlatformAdmin, SessionDep
 from app.api.gateway.deps import GatewayDep
+from app.billing.recalculate import recalculate_costs
 from app.catalog.schemas import (
     ModelCreate,
     ModelOut,
@@ -104,3 +108,27 @@ async def add_price(
     price = await CatalogService(session).add_price(admin.actor, model_id, body)
     gateway.invalidate_caches()
     return PricingOut.model_validate(price)
+
+
+class RecalculateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    model_id: uuid.UUID
+    pricing_id: uuid.UUID
+    start: datetime = Field(alias="from")
+    end: datetime = Field(alias="to")
+
+
+@router.post("/pricing/recalculate")
+async def recalculate_pricing(
+    body: RecalculateIn, admin: PlatformAdmin, session: SessionDep
+) -> dict[str, Any]:
+    """Recompute stored usage costs for one model over a window with a chosen price version."""
+    return await recalculate_costs(
+        session,
+        admin.actor,
+        model_id=body.model_id,
+        pricing_id=body.pricing_id,
+        start=body.start,
+        end=body.end,
+    )

@@ -247,3 +247,52 @@ async def test_finish_stream_records_mid_stream_failure() -> None:
     assert start.attempts[-1].possibly_billed
     h.breaker.clear_local_mirror()
     assert await h.breaker.is_open("a/m1")
+
+
+# --- budget admission hook -------------------------------------------------------------------
+
+
+async def test_budget_denied_candidate_is_skipped_for_a_cheaper_fallback() -> None:
+    a, b = Scripted("a", []), Scripted("b", [])
+    h = Harness(a, b)
+    seen: list[str] = []
+
+    async def admit(c: Candidate) -> bool:
+        seen.append(c.model.ref)
+        return c.model.ref != "a/m1"
+
+    result = await h.executor.complete(
+        decision("a/m1", "b/m2"), build, deadline=1e12, retry=RetryPolicy(), admit=admit
+    )
+    assert result.candidate.model.ref == "b/m2"
+    assert [x.outcome for x in result.attempts] == ["skipped_budget", "success"]
+    assert a.calls == []
+    assert seen == ["a/m1", "b/m2"]
+
+
+async def test_all_candidates_denied_by_budget() -> None:
+    h = Harness(Scripted("a", []), Scripted("b", []))
+
+    async def deny(c: Candidate) -> bool:
+        return False
+
+    with pytest.raises(ExecutionFailedError) as exc:
+        await h.executor.complete(
+            decision("a/m1", "b/m2"), build, deadline=1e12, retry=RetryPolicy(), admit=deny
+        )
+    assert exc.value.reason == "budget_exceeded"
+    assert [x.outcome for x in exc.value.attempts] == ["skipped_budget", "skipped_budget"]
+
+
+async def test_admit_error_aborts_and_releases_breaker_probe() -> None:
+    h = Harness(Scripted("a", []))
+
+    async def boom(c: Candidate) -> bool:
+        raise RuntimeError("budget backend down")
+
+    with pytest.raises(RuntimeError):
+        await h.executor.complete(
+            decision("a/m1"), build, deadline=1e12, retry=RetryPolicy(), admit=boom
+        )
+    # The breaker is still closed and usable.
+    assert await h.breaker.allow("a/m1")

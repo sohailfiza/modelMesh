@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.budgets.manager import BudgetManager, BudgetStore
 from app.catalog.snapshot import CatalogCache
 from app.core.redis import RedisClient
 from app.core.settings import Settings
 from app.database.session import Database
+from app.gateway.admission import AdmissionControl
 from app.gateway.idempotency import IdempotencyStore
 from app.gateway.request_log import RequestLogWriter
 from app.gateway.service import ChatCompletionService
 from app.providers.registry import ProviderRegistry
+from app.rate_limiting.limiter import RateLimiter
+from app.rate_limiting.policies import LimitStore
 from app.reliability.breaker import BreakerConfig, CircuitBreaker
 from app.reliability.executor import ReliableExecutor
 from app.routing.policies import PolicyStore
@@ -29,11 +33,13 @@ class Gateway:
     executor: ReliableExecutor
     chat: ChatCompletionService
     providers: ProviderRegistry
+    admission: AdmissionControl
 
     def invalidate_caches(self) -> None:
         self.catalog.invalidate()
         self.policies.invalidate()
         self.stats.clear_cache()
+        self.admission.invalidate()
 
 
 def build_gateway(
@@ -45,6 +51,13 @@ def build_gateway(
     breaker = CircuitBreaker(BreakerConfig.from_settings(settings), redis)
     router = Router(stats=stats, breaker=breaker, provider_configured=providers.has)
     executor = ReliableExecutor(registry=providers, breaker=breaker, stats=stats, settings=settings)
+    admission = AdmissionControl(
+        settings=settings,
+        limiter=RateLimiter(redis, lease_s=settings.concurrency_lease_s),
+        limits=LimitStore(db.sessionmaker, settings.limit_cache_ttl_s),
+        budgets=BudgetManager(redis, db.sessionmaker),
+        budget_store=BudgetStore(db.sessionmaker, settings.budget_cache_ttl_s),
+    )
     chat = ChatCompletionService(
         settings=settings,
         catalog=catalog,
@@ -55,5 +68,6 @@ def build_gateway(
         idempotency=IdempotencyStore(
             redis, lock_ttl_s=settings.idempotency_lock_ttl_s, ttl_s=settings.idempotency_ttl_s
         ),
+        admission=admission,
     )
-    return Gateway(catalog, policies, stats, breaker, router, executor, chat, providers)
+    return Gateway(catalog, policies, stats, breaker, router, executor, chat, providers, admission)
